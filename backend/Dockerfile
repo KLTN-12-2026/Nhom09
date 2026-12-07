@@ -1,22 +1,20 @@
-# Dockerfile for FoodCare Backend API
-FROM node:20-alpine
+# Multi-stage Dockerfile for FoodCare Backend API
+FROM node:20-alpine AS deps
 
-# Cài đặt thư viện phụ thuộc cho sharp và image processing
 RUN apk add --no-cache vips-dev fftw-dev build-base python3
 
 WORKDIR /app
-
-# Copy package files
 COPY package*.json ./
+RUN npm ci --omit=dev
 
-# Cài đặt dependencies (bỏ qua devDependencies nếu cần)
-RUN npm install --omit=dev
+FROM node:20-alpine
 
-# Copy source code
+RUN apk add --no-cache vips
+
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# Mở cổng 5000
 EXPOSE 5000
 
-# Chạy server
 CMD ["node", "server.js"]

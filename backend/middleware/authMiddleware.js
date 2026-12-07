@@ -1,12 +1,11 @@
 import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
-
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'thanhtinnguyen870@gmail.com';
+import { isAdminEmail } from '../utils/securityHelpers.js';
 
 const protect = async (req, res, next) => {
   const authHeader = req.headers.authorization;
 
-  if (authHeader && authHeader.startsWith('Bearer')) {
+  if (authHeader && authHeader.startsWith('Bearer ')) {
     try {
       const token = authHeader.split(' ')[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
@@ -30,12 +29,10 @@ const protect = async (req, res, next) => {
 };
 
 const admin = (req, res, next) => {
-  if (req.user && req.user.role === 'admin' && req.user.email === ADMIN_EMAIL) {
-    next();
-  } else {
-    res.status(403).json({ message: 'Not authorized as an admin' });
+  if (req.user && req.user.role === 'admin' && isAdminEmail(req.user.email)) {
+    return next();
   }
+  return res.status(403).json({ message: 'Not authorized as an admin' });
 };
 
 export { protect, admin };
-

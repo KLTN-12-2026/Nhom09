@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import OpenAI from 'openai';
 import Food from '../models/Food.js';
 import AIChat from '../models/AIChat.js';
@@ -5,6 +6,7 @@ import AIQuestionLog from '../models/AIQuestionLog.js';
 import Order from '../models/Order.js';
 import User from '../models/User.js';
 import Category from '../models/Category.js';
+import { escapeRegex } from '../utils/securityHelpers.js';
 
 const detectQuestionTopics = (text = '') => {
   const lower = text.toLowerCase();
@@ -72,17 +74,123 @@ const isValidAIResponse = (text, userMessage = '') => {
   return true;
 };
 
+const MENU_CACHE_TTL_MS = 60 * 1000;
+let menuSnapshotCache = null;
+let menuSnapshotExpiresAt = 0;
+
+let cachedGeminiClient = null;
+let cachedGeminiKey = '';
+let cachedGroqClient = null;
+let cachedGroqKey = '';
+
+const getGeminiClient = () => {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  if (!cachedGeminiClient || cachedGeminiKey !== apiKey) {
+    cachedGeminiClient = new OpenAI({
+      apiKey,
+      baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
+      timeout: 8500,
+      maxRetries: 0,
+    });
+    cachedGeminiKey = apiKey;
+  }
+  return cachedGeminiClient;
+};
+
+const getGroqClient = () => {
+  const apiKey = (process.env.GROQ_API_KEY || '').trim();
+  if (!apiKey) return null;
+  if (!cachedGroqClient || cachedGroqKey !== apiKey) {
+    cachedGroqClient = new OpenAI({
+      apiKey,
+      baseURL: 'https://api.groq.com/openai/v1',
+      timeout: 5500,
+      maxRetries: 0,
+    });
+    cachedGroqKey = apiKey;
+  }
+  return cachedGroqClient;
+};
+
+export const invalidateMenuCache = () => {
+  menuSnapshotCache = null;
+  menuSnapshotExpiresAt = 0;
+};
+
+const groupByCategory = (foods) => {
+  const map = {};
+  for (const f of foods) {
+    const cat = f.category?.name || 'Khác';
+    if (!map[cat]) map[cat] = [];
+    map[cat].push(f);
+  }
+  return map;
+};
+
+const formatFoodLine = (f) => {
+  const nut = f.nutrition || {};
+  const priceStr = f.discountPrice && f.discountPrice < f.price
+    ? `${Math.round(f.discountPrice / 1000)}k (gốc ${Math.round(f.price / 1000)}k)`
+    : `${Math.round((f.price || 0) / 1000)}k`;
+  const nutStr = [
+    nut.calories ? `${nut.calories}cal` : '',
+    nut.protein ? `đạm${nut.protein}g` : '',
+  ].filter(Boolean).join(' ');
+  const tags = f.healthTags?.slice(0, 2).join(', ') || '';
+  const ingr = f.ingredients?.slice(0, 3).map((i) => i.replace(/\s*\(.*?\)/g, '').trim()).join(', ') || '';
+  return [
+    `• ${f.name} | ${priceStr}`,
+    nutStr && `[${nutStr}]`,
+    tags && `tag:${tags}`,
+    ingr && `TP:${ingr}`,
+  ].filter(Boolean).join(' | ');
+};
+
+const sortByPopularity = (foods) =>
+  [...foods].sort((a, b) => {
+    const scoreA = (a.ratingAverage || 0) * Math.log1p(a.soldCount || 0);
+    const scoreB = (b.ratingAverage || 0) * Math.log1p(b.soldCount || 0);
+    return scoreB - scoreA;
+  });
+
+const getMenuSnapshot = async () => {
+  const now = Date.now();
+  if (menuSnapshotCache && now < menuSnapshotExpiresAt) {
+    return menuSnapshotCache;
+  }
+
+  const allFoods = await Food.find({})
+    .populate('category', 'name')
+    .select('name price discountPrice healthTags suitableFor warningFor nutrition ingredients isAvailable stock ratingAverage ratingCount soldCount category')
+    .lean();
+
+  const availableFoods = allFoods.filter((f) => f.isAvailable !== false);
+  const unavailableFoods = allFoods.filter((f) => f.isAvailable === false);
+  const grouped = groupByCategory(availableFoods);
+  const availableFoodContext = Object.entries(grouped)
+    .map(([cat, foods]) => `[${cat}]\n${sortByPopularity(foods).map(formatFoodLine).join('\n')}`)
+    .join('\n\n');
+  const unavailableFoodContext = unavailableFoods.length > 0
+    ? unavailableFoods.map((f) => f.name).join(', ')
+    : 'Không có món nào tạm hết';
+
+  menuSnapshotCache = {
+    availableFoods,
+    unavailableFoods,
+    availableFoodContext,
+    unavailableFoodContext,
+  };
+  menuSnapshotExpiresAt = now + MENU_CACHE_TTL_MS;
+  return menuSnapshotCache;
+};
+
 const generateAIResponse = async (systemPrompt, conversationHistory, message) => {
   const messages = buildMessages(systemPrompt, conversationHistory, message);
+  const gemini = getGeminiClient();
 
-  if (process.env.GEMINI_API_KEY) {
+  if (gemini) {
     try {
-      const gemini = new OpenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-        timeout: 8500,
-        maxRetries: 0,
-      });
       const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
       const completion = await gemini.chat.completions.create({
         model,
@@ -100,14 +208,8 @@ const generateAIResponse = async (systemPrompt, conversationHistory, message) =>
     }
   }
 
-  if (process.env.GROQ_API_KEY) {
-    const groq = new OpenAI({
-      apiKey: process.env.GROQ_API_KEY,
-      baseURL: 'https://api.groq.com/openai/v1',
-      timeout: 5500,
-      maxRetries: 0,
-    });
-
+  const groq = getGroqClient();
+  if (groq) {
     const candidateModels = [process.env.GROQ_MODEL, 'qwen/qwen3.8-27b']
       .filter(Boolean)
       .filter((m, idx, arr) => arr.indexOf(m) === idx);
@@ -129,22 +231,24 @@ const generateAIResponse = async (systemPrompt, conversationHistory, message) =>
       }
     }
 
-    try {
-      const cleanMessages = [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: message }
-      ];
-      const directCompletion = await groq.chat.completions.create({
-        model: 'qwen/qwen3.8-27b',
-        messages: cleanMessages,
-        ...GROQ_CONFIG,
-      });
-      const content = directCompletion.choices?.[0]?.message?.content;
-      if (content && isValidAIResponse(content, message)) {
-        return content.trim();
+    if (conversationHistory.length > 0 && candidateModels[0]) {
+      try {
+        const cleanMessages = [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: message },
+        ];
+        const directCompletion = await groq.chat.completions.create({
+          model: candidateModels[0],
+          messages: cleanMessages,
+          ...GROQ_CONFIG,
+        });
+        const content = directCompletion.choices?.[0]?.message?.content;
+        if (content && isValidAIResponse(content, message)) {
+          return content.trim();
+        }
+      } catch (directErr) {
+        console.warn('Groq direct retry error:', directErr.message);
       }
-    } catch (directErr) {
-      console.warn('Groq direct retry error:', directErr.message);
     }
   }
 
@@ -172,7 +276,6 @@ const extractRecommendedFoodNames = (aiResponseText, availableFoods = []) => {
       .filter(Boolean);
   }
 
-  // Fallback an toàn: Nếu AI bị ngắt cụt mất dòng RECOMMENDATIONS, tự động quét tên món in đậm trong văn bản
   if (recommendedFoodNames.length === 0 && Array.isArray(availableFoods) && availableFoods.length > 0) {
     const boldMatches = aiResponseText.match(/\*\*([^*]+)\*\*/g) || [];
     for (const bold of boldMatches) {
@@ -182,7 +285,6 @@ const extractRecommendedFoodNames = (aiResponseText, availableFoods = []) => {
         recommendedFoodNames.push(found.name);
       }
     }
-    // Nếu vẫn chưa có và không phải câu chào/xã giao/từ chối
     if (recommendedFoodNames.length === 0 && !/chào|hẹn gặp|thời tiết|chúc bạn/i.test(aiResponseText)) {
       for (const f of availableFoods) {
         if (aiResponseText.includes(f.name) && !recommendedFoodNames.includes(f.name)) {
@@ -199,7 +301,6 @@ const extractRecommendedFoodNames = (aiResponseText, availableFoods = []) => {
   };
 };
 
-// Fallback thông minh dựa trên dữ liệu thực tế trong DB khi cả 2 API AI đều gặp sự cố mạng
 const generateSmartFallback = (message, availableFoods = [], hp = {}, alreadyRecommendedList = []) => {
   const lowerMsg = (message || '').toLowerCase();
   const allergies = (hp.allergies || []).map(a => String(a).toLowerCase());
@@ -207,7 +308,6 @@ const generateSmartFallback = (message, availableFoods = [], hp = {}, alreadyRec
   const isDiabetes = conditions.some(c => c.includes('tiểu đường'));
   const isWeightLoss = hp.goal === 'weight_loss' || /giảm cân|giảm mỡ/i.test(lowerMsg);
 
-  // Lọc an toàn: loại bỏ món chứa thành phần dị ứng
   let safeFoods = availableFoods.filter(f => {
     const fName = (f.name || '').toLowerCase();
     const fIngr = (f.ingredients || []).join(' ').toLowerCase();
@@ -217,7 +317,6 @@ const generateSmartFallback = (message, availableFoods = [], hp = {}, alreadyRec
     return true;
   });
 
-  // Ưu tiên món chưa được gợi ý trước đó
   const unrecommendedFoods = safeFoods.filter(f => !alreadyRecommendedList.includes(f.name));
   const candidatePool = unrecommendedFoods.length >= 3 ? unrecommendedFoods : safeFoods;
 
@@ -277,9 +376,6 @@ const generateSmartFallback = (message, availableFoods = [], hp = {}, alreadyRec
   return `${topicIntro}\n\n${lines.join('\n')}\n\nRECOMMENDATIONS: ${JSON.stringify(names)}`;
 };
 
-// @desc    Get AI Food Recommendation
-// @route   POST /api/ai/recommend
-// @access  Private
 export const recommendFood = async (req, res) => {
   try {
     const message = String(req.body.message || '').trim();
@@ -293,72 +389,20 @@ export const recommendFood = async (req, res) => {
       return res.status(400).json({ message: 'Cau hoi vuot qua do dai cho phep (toi da 1000 ky tu).' });
     }
 
-    // 1. TẢI DỮ LIỆU THỰC ĐƠN TOÀN DIỆN (Đầy đủ dinh dưỡng, nguyên liệu, trạng thái, đánh giá, lượt bán)
-    const allFoods = await Food.find({})
-      .populate('category', 'name')
-      .select('name price discountPrice healthTags suitableFor warningFor nutrition ingredients isAvailable stock ratingAverage ratingCount soldCount category')
-      .lean();
+    const [menuSnapshot, fullUser, recentOrders, recentChats] = await Promise.all([
+      getMenuSnapshot(),
+      User.findById(user._id).populate('favoriteFoods', 'name price').lean(),
+      Order.find({ user: user._id }).sort({ createdAt: -1 }).limit(2).lean(),
+      AIChat.find({ user: user._id }).sort({ createdAt: -1 }).limit(12).populate('recommendedFoods', 'name').lean(),
+    ]);
 
-    const availableFoods = allFoods.filter((f) => f.isAvailable !== false);
-    const unavailableFoods = allFoods.filter((f) => f.isAvailable === false);
+    const {
+      availableFoods,
+      unavailableFoods,
+      availableFoodContext,
+      unavailableFoodContext,
+    } = menuSnapshot;
 
-    // Gửi TOÀN BỘ menu cho AI tự lọc ngữ nghĩa — 58 món ≈ 2,500 tokens, nằm trong giới hạn
-    // Gemini 2.5 Flash (1M token context). Không còn regex brittle, AI tự hiểu ý định user.
-    //
-    // Format mỗi món: tên | danh mục | giá | calo, đạm, carb, fat | tags | thành phần chính |
-    //                  phù hợp với | cảnh báo | ★rating (lượt bán)
-    //
-    // Nhóm theo danh mục để AI nhận diện category nhanh hơn.
-    const groupByCategory = (foods) => {
-      const map = {};
-      for (const f of foods) {
-        const cat = f.category?.name || 'Khác';
-        if (!map[cat]) map[cat] = [];
-        map[cat].push(f);
-      }
-      return map;
-    };
-
-    const formatFoodLine = (f) => {
-      const nut = f.nutrition || {};
-      const priceStr = f.discountPrice && f.discountPrice < f.price
-        ? `${Math.round(f.discountPrice / 1000)}k (gốc ${Math.round(f.price / 1000)}k)`
-        : `${Math.round((f.price || 0) / 1000)}k`;
-      const nutStr = [
-        nut.calories ? `${nut.calories}cal` : '',
-        nut.protein  ? `đạm${nut.protein}g` : '',
-      ].filter(Boolean).join(' ');
-      const tags    = f.healthTags?.slice(0, 2).join(', ') || '';
-      const ingr    = f.ingredients?.slice(0, 3).map((i) => i.replace(/\s*\(.*?\)/g, '').trim()).join(', ') || '';
-      const parts = [
-        `• ${f.name} | ${priceStr}`,
-        nutStr    && `[${nutStr}]`,
-        tags      && `tag:${tags}`,
-        ingr      && `TP:${ingr}`,
-      ].filter(Boolean).join(' | ');
-      return parts;
-    };
-
-    // Sắp xếp món trong mỗi danh mục theo độ phổ biến (rating × soldCount)
-    // → AI ưu tiên gợi ý món bán chạy / được đánh giá cao hơn mặc định
-    const sortByPopularity = (foods) =>
-      [...foods].sort((a, b) => {
-        const scoreA = (a.ratingAverage || 0) * Math.log1p(a.soldCount || 0);
-        const scoreB = (b.ratingAverage || 0) * Math.log1p(b.soldCount || 0);
-        return scoreB - scoreA;
-      });
-
-    const grouped = groupByCategory(availableFoods);
-    const availableFoodContext = Object.entries(grouped)
-      .map(([cat, foods]) => `[${cat}]\n${sortByPopularity(foods).map(formatFoodLine).join('\n')}`)
-      .join('\n\n');
-
-    // Format danh sách món tạm hết gọn gàng
-    const unavailableFoodContext = unavailableFoods.length > 0
-      ? unavailableFoods.map((f) => f.name).join(', ')
-      : 'Không có món nào tạm hết';
-
-    // Nhận diện nhanh nếu khách hỏi đích danh món đang tạm hết
     const removeAccents = (str = '') =>
       str.replace(/đ/gi, 'd').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 
@@ -374,8 +418,6 @@ export const recommendFood = async (req, res) => {
       unavailableNotice = `\n⚠️ CẢNH BÁO: Khách hàng đang hỏi về món ${namesStr} - món này ĐANG TẠM HẾT trên hệ thống! BẮT BUỘC thông báo rõ ràng là tạm hết, KHÔNG được nói còn hàng và KHÔNG nhầm lẫn với bất kỳ món nào khác. Có thể gợi ý món thay thế tương tự đang có sẵn.`;
     }
 
-    // 2. TẢI DỮ LIỆU NGƯỜI DÙNG & HỒ SƠ SỨC KHỎE CHI TIẾT
-    const fullUser = await User.findById(user._id).populate('favoriteFoods', 'name price').lean();
     const hp = fullUser?.healthProfile || {};
 
     let bmiValue = '';
@@ -415,19 +457,12 @@ export const recommendFood = async (req, res) => {
       ? (Array.isArray(hp.allergies) ? hp.allergies.join(', ') : hp.allergies)
       : 'Không có ghi nhận dị ứng';
 
-    // Thông tin tài khoản & thành viên
     const accountInfo = [
       `Tên khách hàng: ${fullUser?.name || 'Bạn'}`,
       `Hạng thành viên: ${fullUser?.tier || 'Thành viên'}`,
       `Tổng chi tiêu: ${(fullUser?.totalSpent || 0).toLocaleString('vi-VN')}đ`,
       fullUser?.favoriteFoods?.length ? `Món yêu thích: ${fullUser.favoriteFoods.map((f) => f.name).join(', ')}` : 'Chưa lưu món yêu thích',
     ].join(' | ');
-
-    // 3. TẢI ĐƠN HÀNG GẦN ĐÂY CỦA KHÁCH HÀNG (Giới hạn gọn nhẹ để tránh phình token)
-    const recentOrders = await Order.find({ user: user._id })
-      .sort({ createdAt: -1 })
-      .limit(2)
-      .lean();
 
     const statusMap = {
       pending: 'Chờ xác nhận',
@@ -450,16 +485,8 @@ export const recommendFood = async (req, res) => {
       }).join('\n')
       : 'Khách hàng chưa có đơn hàng nào gần đây.';
 
-    // 4. LẤY LỊCH SỬ CHAT GẦN NHẤT & TỔNG HỢP MÓN ĐÃ TỪNG GỢI Ý (LÀM SẠCH CHỐNG NHIỄM ĐỘC NGỮ CẢNH)
-    const recentChats = await AIChat.find({ user: user._id })
-      .sort({ createdAt: -1 })
-      .limit(12)
-      .populate('recommendedFoods', 'name')
-      .lean();
     recentChats.reverse();
 
-    // BỘ LỌC CHỐNG NHIỄM ĐỘC NGỮ CẢNH (Context Sanitizer):
-    // Tuyệt đối loại bỏ các tin nhắn assistant bị rác, bị cụt (< 35 ký tự như "Dựa", "Theo", "FoodCare xin")
     const validCleanChats = recentChats.filter((c) => {
       const resp = (c.response || '').trim();
       if (!resp || resp.length < 35) return false;
@@ -467,7 +494,6 @@ export const recommendFood = async (req, res) => {
       return true;
     });
 
-    // Tập hợp danh sách các món ăn đã được gợi ý trong các câu chat gần đây để đưa vào danh sách cấm lặp
     const previouslyRecommendedSet = new Set();
     for (const c of recentChats) {
       if (Array.isArray(c.recommendedFoods)) {
@@ -489,7 +515,6 @@ export const recommendFood = async (req, res) => {
         .replace(/(?:\n|^)\s*(?:\*{0,2})RECOMMENDATIONS(?:\*{0,2})\s*:[\s\S]*$/i, '')
         .trim();
 
-    // Giữ tối đa 5 cặp tin nhắn sạch gần nhất (chống tràn token)
     const conversationHistory = validCleanChats.slice(-5)
       .map((c) => ({
         user: c.message ? String(c.message).slice(0, 300) : '',
@@ -512,7 +537,6 @@ export const recommendFood = async (req, res) => {
 + BẮT BUỘC chọn 100% món MỚI HOÀN TOÀN từ thực đơn hiện có.`
       : '';
 
-    // 5. SYSTEM PROMPT THEO QUY TRÌNH XỬ LÝ & PHÂN LOẠI Ý ĐỊNH
     const systemPrompt = `# VAI TRÒ & ĐỊNH DANH
 Bạn là "Trợ lý Dinh dưỡng AI của FoodCare" – chuyên gia tư vấn thực đơn lành mạnh và chăm sóc khách hàng trên website thương mại điện tử FoodCare.
 ${conversationFlowConstraint}
@@ -584,7 +608,13 @@ Dòng cuối cùng BẮT BUỘC có dạng: RECOMMENDATIONS: ["Tên món 1", "T�
       const lowerMsg = message.toLowerCase();
       if (/cân nặng|chiều cao|bao nhiêu kg|thể trạng|bmi|hồ sơ/i.test(lowerMsg)) {
         if (hp.weight || hp.height) {
-          aiResponseText = `Theo hồ sơ sức khỏe của bạn:\n• ${healthSummary}.\n\nBạn có thể cập nhật thông tin trong trang Hồ sơ cá nhân bất cứ lúc nào!\nRECOMMENDATIONS: []`;
+          const fallbackHealthSummary = [
+            userMetrics,
+            `Mục tiêu: ${healthGoal}`,
+            `Bệnh lý: ${healthConditions}`,
+            `Dị ứng: ${allergies}`,
+          ].join('\n• ');
+          aiResponseText = `Theo hồ sơ sức khỏe của bạn:\n• ${fallbackHealthSummary}\n\nBạn có thể cập nhật thông tin trong trang Hồ sơ cá nhân bất cứ lúc nào!\nRECOMMENDATIONS: []`;
         } else {
           aiResponseText = `Bạn chưa cập nhật thông tin chiều cao và cân nặng trong hồ sơ sức khỏe. Vui lòng vào trang Hồ sơ cá nhân để cập nhật nhé!\nRECOMMENDATIONS: []`;
         }
@@ -597,14 +627,12 @@ Dòng cuối cùng BẮT BUỘC có dạng: RECOMMENDATIONS: ["Tên món 1", "T�
         const names = drinkFoods.map((f) => f.name);
         aiResponseText = `FoodCare gợi ý một số thức uống thanh mát, lành mạnh cho bạn:\n\n${drinkFoods.map((f) => `- **${f.name}** (${(f.price || 0).toLocaleString('vi-VN')}đ)`).join('\n')}\nRECOMMENDATIONS: ${JSON.stringify(names)}`;
       } else {
-        // Fallback chuyên gia thông minh: Tự động phân tích món ăn theo Database & Hồ sơ sức khỏe thay vì báo lỗi
         aiResponseText = generateSmartFallback(message, availableFoods, hp, alreadyRecommendedList);
       }
     }
 
     const { responseMessage, recommendedFoodNames } = extractRecommendedFoodNames(aiResponseText, availableFoods);
 
-    // Hậu kiểm làm sạch: Bỏ câu chào hỏi rập khuôn nếu đang trong cuộc hội thoại tiếp diễn
     let finalResponseMessage = responseMessage;
     if (isOngoingConversation) {
       finalResponseMessage = finalResponseMessage
@@ -618,7 +646,6 @@ Dòng cuối cùng BẮT BUỘC có dạng: RECOMMENDATIONS: ["Tên món 1", "T�
       const regexPatterns = recommendedFoodNames.map(
         (name) => new RegExp(`^${name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
       );
-      // Chỉ lấy các món ĐANG CÓ SẴN (isAvailable: true) để hiển thị card trong chat
       const foodsInDb = await Food.find({
         name: { $in: regexPatterns },
         isAvailable: { $ne: false },
@@ -626,10 +653,8 @@ Dòng cuối cùng BẮT BUỘC có dạng: RECOMMENDATIONS: ["Tên món 1", "T�
       recommendedFoods = foodsInDb.map(f => f._id);
     }
 
-    // Lưu lịch sử chat (người dùng có thể xem và tự xóa)
     const chat = await AIChat.create({ user: user._id, message, response: finalResponseMessage, recommendedFoods });
 
-    // Lưu vĩnh viễn vào bảng log câu hỏi (AIQuestionLog - độc lập, không bị xóa theo lịch sử chat của user)
     AIQuestionLog.create({
       user: user._id,
       userName: user.name || 'Khách hàng',
@@ -640,7 +665,6 @@ Dòng cuối cùng BẮT BUỘC có dạng: RECOMMENDATIONS: ["Tên món 1", "T�
       recommendedFoods,
     }).catch((logErr) => console.error('Lỗi khi lưu AIQuestionLog:', logErr.message));
 
-    // Trả về kèm thông tin món ăn
     const populatedChat = await AIChat.findById(chat._id).populate('recommendedFoods', 'name images price nutrition healthTags');
 
     res.json(populatedChat);
@@ -650,14 +674,10 @@ Dòng cuối cùng BẮT BUỘC có dạng: RECOMMENDATIONS: ["Tên món 1", "T�
   }
 };
 
-// @desc    Get Chat History
-// @route   GET /api/ai/history
-// @access  Private (User gets own chats; Admin can get all chats with ?all=true or ?userId=...)
 export const getChatHistory = async (req, res) => {
   try {
     let filter = { user: req.user._id };
 
-    // Nếu là admin và có query all=true hoặc userId thì cho phép xem toàn bộ
     if (req.user.role === 'admin' && (req.query.all === 'true' || req.query.userId)) {
       filter = req.query.userId ? { user: req.query.userId } : {};
     }
@@ -665,7 +685,8 @@ export const getChatHistory = async (req, res) => {
     const history = await AIChat.find(filter)
       .populate('user', 'name email avatar')
       .populate('recommendedFoods', 'name images price nutrition healthTags')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     res.json(history);
   } catch (error) {
@@ -673,15 +694,14 @@ export const getChatHistory = async (req, res) => {
   }
 };
 
-// @desc    Delete a single chat entry
-// @route   DELETE /api/ai/history/:id
-// @access  Private (User can delete own chat, Admin can delete any)
 export const deleteChatEntry = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Không tìm thấy cuộc trò chuyện.' });
+    }
     const chat = await AIChat.findById(req.params.id);
     if (!chat) return res.status(404).json({ message: 'Không tìm thấy cuộc trò chuyện.' });
 
-    // Người dùng chỉ được xóa lịch sử của chính mình, Admin có thể xóa bất kỳ
     if (chat.user.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
       return res.status(403).json({ message: 'Không có quyền xóa cuộc trò chuyện này.' });
     }
@@ -693,9 +713,6 @@ export const deleteChatEntry = async (req, res) => {
   }
 };
 
-// @desc    Clear chat history
-// @route   DELETE /api/ai/history
-// @access  Private (User clears own chats, Admin can clear all or specific user)
 export const clearChatHistory = async (req, res) => {
   try {
     let filter = { user: req.user._id };
@@ -715,35 +732,36 @@ export const clearChatHistory = async (req, res) => {
   }
 };
 
-// @desc    Get AI Question Logs (for Admin analytics & management)
-// @route   GET /api/ai/logs
-// @access  Private/Admin
 export const getAIQuestionLogs = async (req, res) => {
   try {
     const pageSize = Math.min(Number(req.query.limit) || 20, 100);
     const page = Math.max(Number(req.query.page) || 1, 1);
     const topic = req.query.topic;
-    const search = req.query.search;
+    const search = String(req.query.search || '').trim();
 
     const query = {};
     if (topic && topic !== 'all') {
       query.topics = topic;
     }
     if (search) {
+      const safeSearch = escapeRegex(search);
       query.$or = [
-        { question: { $regex: search, $options: 'i' } },
-        { userName: { $regex: search, $options: 'i' } },
-        { userEmail: { $regex: search, $options: 'i' } },
+        { question: { $regex: safeSearch, $options: 'i' } },
+        { userName: { $regex: safeSearch, $options: 'i' } },
+        { userEmail: { $regex: safeSearch, $options: 'i' } },
       ];
     }
 
-    const count = await AIQuestionLog.countDocuments(query);
-    const logs = await AIQuestionLog.find(query)
-      .populate('user', 'name email avatar phone')
-      .populate('recommendedFoods', 'name price images nutrition')
-      .sort({ createdAt: -1 })
-      .limit(pageSize)
-      .skip(pageSize * (page - 1));
+    const [count, logs] = await Promise.all([
+      AIQuestionLog.countDocuments(query),
+      AIQuestionLog.find(query)
+        .populate('user', 'name email avatar phone')
+        .populate('recommendedFoods', 'name price images nutrition')
+        .sort({ createdAt: -1 })
+        .limit(pageSize)
+        .skip(pageSize * (page - 1))
+        .lean(),
+    ]);
 
     res.json({
       logs,
@@ -756,11 +774,11 @@ export const getAIQuestionLogs = async (req, res) => {
   }
 };
 
-// @desc    Delete a single AI question log (Admin only)
-// @route   DELETE /api/ai/logs/:id
-// @access  Private/Admin
 export const deleteAIQuestionLog = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Không tìm thấy nhật ký câu hỏi.' });
+    }
     const log = await AIQuestionLog.findById(req.params.id);
     if (!log) {
       return res.status(404).json({ message: 'Không tìm thấy nhật ký câu hỏi.' });
@@ -772,9 +790,6 @@ export const deleteAIQuestionLog = async (req, res) => {
   }
 };
 
-// @desc    Clear all AI question logs (Admin only)
-// @route   DELETE /api/ai/logs
-// @access  Private/Admin
 export const clearAIQuestionLogs = async (req, res) => {
   try {
     const result = await AIQuestionLog.deleteMany({});
@@ -782,5 +797,12 @@ export const clearAIQuestionLogs = async (req, res) => {
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
+};
+
+export {
+  detectQuestionTopics,
+  isValidAIResponse,
+  extractRecommendedFoodNames,
+  generateSmartFallback,
 };
 

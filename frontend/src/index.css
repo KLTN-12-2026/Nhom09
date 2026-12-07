@@ -30,7 +30,6 @@
 }
 
 @layer base {
-  /* ── Smooth scrolling toàn trang ── */
   html {
     scroll-behavior: smooth;
     -webkit-text-size-adjust: 100%;
@@ -39,36 +38,29 @@
 
   body {
     @apply bg-light text-dark font-sans overflow-x-hidden;
-    /* Tối ưu font rendering */
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
-    /* Tránh reflow khi scroll */
     overscroll-behavior-y: none;
   }
 
-  /* Tối ưu hình ảnh mặc định */
   img {
     display: block;
     max-width: 100%;
-    /* GPU composite layer cho ảnh animated */
     will-change: auto;
   }
 
-  /* Smooth focus outline */
   :focus-visible {
     outline: 2px solid #16845B;
     outline-offset: 2px;
   }
 
-  /* Tối ưu scroll container */
   * {
     scroll-margin-top: 5rem;
   }
 }
 
 @layer utilities {
-  /* ── Glassmorphism ── */
   .glassmorphism {
     @apply bg-white/70 backdrop-blur-md border border-white/20;
   }
@@ -90,10 +82,8 @@
     @apply opacity-100;
   }
 
-  /* ── Buttons ── */
   .neo-button {
     @apply relative overflow-hidden transition-all duration-300 shadow-lg hover:shadow-xl hover:-translate-y-1;
-    /* GPU layer hint */
     will-change: transform, box-shadow;
   }
 
@@ -106,23 +96,19 @@
     @apply translate-x-full transition-transform duration-700 ease-in-out;
   }
 
-  /* ── Typography ── */
   .text-gradient {
     @apply bg-clip-text text-transparent bg-gradient-to-r from-primary to-secondary;
   }
 
-  /* ── Cards ── */
   .card-3d {
     @apply transition-transform duration-500 hover:-translate-y-2 hover:shadow-3d;
     will-change: transform;
   }
 
-  /* ── Admin ── */
   .admin-input {
     @apply h-11 w-full rounded-md border border-slate-200 bg-white px-3 text-sm outline-none transition focus:border-slate-500;
   }
 
-  /* ── Animations ── */
   .animate-menu-fade {
     animation: menu-fade 200ms ease-out both;
   }
@@ -155,20 +141,17 @@
     animation: fade-in 250ms ease-out both;
   }
 
-  /* ── Skeleton loading ── */
   .skeleton {
     background: linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%);
     background-size: 200% 100%;
     animation: skeleton-shimmer 1.5s infinite;
   }
 
-  /* ── Page transitions ── */
   .page-enter {
     animation: page-in 200ms ease-out both;
   }
 }
 
-/* ── Blob decorations ── */
 .blob {
   position: absolute;
   filter: blur(80px);
@@ -177,7 +160,6 @@
   will-change: transform;
 }
 
-/* ── Keyframes ── */
 @keyframes menu-fade {
   from { opacity: 0.72; transform: translateY(6px); }
   to   { opacity: 1;    transform: translateY(0); }
@@ -213,7 +195,6 @@
   to   { opacity: 1; transform: translateY(0); }
 }
 
-/* ── Reduce motion: tắt animation cho người dùng yêu cầu ── */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
@@ -223,7 +204,6 @@
   }
 }
 
-/* ── Custom scrollbar ── */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

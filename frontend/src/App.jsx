@@ -5,7 +5,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'r
 import Header from './components/Header';
 import Footer from './components/Footer';
 import ScrollToTop from './components/ScrollToTop';
-import { useAuth } from './context/AuthContext';
+import { useAuth } from './hooks/useAuth';
 
 const Home          = lazy(() => import('./pages/Home'));
 const Foods         = lazy(() => import('./pages/Foods'));

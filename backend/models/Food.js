@@ -71,6 +71,11 @@ const foodSchema = mongoose.Schema(
   }
 );
 
+foodSchema.index({ isAvailable: 1, category: 1 });
+foodSchema.index({ soldCount: -1 });
+foodSchema.index({ ratingAverage: -1 });
+foodSchema.index({ name: 'text', description: 'text' });
+
 const Food = mongoose.model('Food', foodSchema);
 export default Food;
 

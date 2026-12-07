@@ -1,10 +1,9 @@
-import { createContext, useContext, useReducer, useEffect, useState, useRef } from 'react';
+import { useReducer, useEffect, useState, useRef } from 'react';
 import { toast } from 'react-toastify';
-import { useAuth } from './AuthContext';
+import { useAuth } from '../hooks/useAuth';
+import { CartContext } from '../hooks/useCart';
 import { checkFoodHealthConflict } from '../utils/nutritionCalculator';
 import AllergyWarningModal from '../components/AllergyWarningModal';
-
-const CartContext = createContext();
 
 const getStoredCartItems = () => {
   try {
@@ -15,20 +14,33 @@ const getStoredCartItems = () => {
   }
 };
 
+const getEffectivePrice = (item) => {
+  const basePrice = Number(item?.price) || 0;
+  const discountPrice = Number(item?.discountPrice);
+  if (Number.isFinite(discountPrice) && discountPrice > 0 && discountPrice < basePrice) {
+    return discountPrice;
+  }
+  return basePrice;
+};
+
 const cartReducer = (state, action) => {
   switch (action.type) {
     case 'ADD_TO_CART': {
       const foodId = action.payload._id || action.payload.food;
+      const effectivePrice = getEffectivePrice(action.payload);
       const existingItem = state.cartItems.find(item => item.food === foodId);
       if (existingItem) {
         return {
           ...state,
           cartItems: state.cartItems.map(item =>
-            item.food === foodId ? { ...item, quantity: item.quantity + 1 } : item
+            item.food === foodId ? { ...item, price: effectivePrice, quantity: item.quantity + 1 } : item
           ),
         };
       }
-      return { ...state, cartItems: [...state.cartItems, { ...action.payload, food: foodId, quantity: 1 }] };
+      return {
+        ...state,
+        cartItems: [...state.cartItems, { ...action.payload, price: effectivePrice, food: foodId, quantity: 1 }],
+      };
     }
     case 'REMOVE_FROM_CART':
       return {
@@ -175,6 +187,4 @@ export const CartProvider = ({ children }) => {
     </CartContext.Provider>
   );
 };
-
-export const useCart = () => useContext(CartContext);
 

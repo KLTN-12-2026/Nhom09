@@ -4,6 +4,28 @@ import Category from '../models/Category.js';
 import Review from '../models/Review.js';
 import Order from '../models/Order.js';
 import Notification from '../models/Notification.js';
+import { escapeRegex, isValidMediaUrl } from '../utils/securityHelpers.js';
+import { emitAdminNotification } from '../utils/socketEmitter.js';
+import { invalidateMenuCache } from './aiController.js';
+
+const recalculateFoodRating = async (foodId) => {
+  const objectId = new mongoose.Types.ObjectId(foodId);
+  const [stats] = await Review.aggregate([
+    { $match: { food: objectId } },
+    {
+      $group: {
+        _id: null,
+        ratingCount: { $sum: 1 },
+        ratingAverage: { $avg: '$rating' },
+      },
+    },
+  ]);
+
+  return {
+    ratingCount: stats?.ratingCount || 0,
+    ratingAverage: stats?.ratingAverage || 0,
+  };
+};
 
 const isValidRating = (rating) => {
   const numericRating = Number(rating);
@@ -12,8 +34,9 @@ const isValidRating = (rating) => {
 
 export const getFoods = async (req, res) => {
   try {
-    const keyword = req.query.keyword
-      ? { name: { $regex: req.query.keyword, $options: 'i' } }
+    const rawKeyword = String(req.query.keyword || '').trim();
+    const keyword = rawKeyword
+      ? { name: { $regex: escapeRegex(rawKeyword), $options: 'i' } }
       : {};
 
     let categoryFilter = {};
@@ -27,9 +50,9 @@ export const getFoods = async (req, res) => {
           $or: [
             { slug: rawCategory },
             { slug: slugPattern },
-            { name: { $regex: `^${rawCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } },
+            { name: { $regex: `^${escapeRegex(rawCategory)}$`, $options: 'i' } },
           ],
-        }).select('_id');
+        }).select('_id').lean();
 
         if (matchedCategory) {
           categoryFilter = { category: matchedCategory._id };
@@ -40,12 +63,26 @@ export const getFoods = async (req, res) => {
     }
 
     const filters = { ...keyword, ...categoryFilter };
-    const foods = await Food.find(filters).populate('category', 'name slug');
+    const query = Food.find(filters).populate('category', 'name slug').lean();
+
+    if (req.query.limit) {
+      const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
+      const page = Math.max(Number(req.query.page) || 1, 1);
+      const [total, foods] = await Promise.all([
+        Food.countDocuments(filters),
+        query.limit(limit).skip(limit * (page - 1)),
+      ]);
+      res.set('X-Total-Count', String(total));
+      res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+      return res.json(foods);
+    }
+
+    const foods = await query;
 
     res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
-    res.json(foods);
+    return res.json(foods);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -54,29 +91,27 @@ export const getFoodById = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(404).json({ message: 'Food not found' });
     }
-    const food = await Food.findById(req.params.id).populate('category', 'name slug');
+    const food = await Food.findById(req.params.id).populate('category', 'name slug').lean();
 
     if (food) {
-      res.json(food);
-    } else {
-      res.status(404).json({ message: 'Food not found' });
+      return res.json(food);
     }
+    return res.status(404).json({ message: 'Food not found' });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
 export const getFoodBySlug = async (req, res) => {
   try {
-    const food = await Food.findOne({ slug: req.params.slug }).populate('category', 'name slug');
+    const food = await Food.findOne({ slug: req.params.slug }).populate('category', 'name slug').lean();
 
     if (food) {
-      res.json(food);
-    } else {
-      res.status(404).json({ message: 'Food not found' });
+      return res.json(food);
     }
+    return res.status(404).json({ message: 'Food not found' });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -114,8 +149,8 @@ export const createFoodReview = async (req, res) => {
 
       const validMediaUrls = Array.isArray(mediaUrls)
         ? mediaUrls
-            .filter((m) => m && typeof m.url === 'string' && m.url.startsWith('http'))
-            .map((m) => ({ url: m.url, type: m.type === 'video' ? 'video' : 'image' }))
+            .filter((m) => m && isValidMediaUrl(m.url))
+            .map((m) => ({ url: m.url.trim(), type: m.type === 'video' ? 'video' : 'image' }))
             .slice(0, 5)
         : [];
 
@@ -138,15 +173,15 @@ export const createFoodReview = async (req, res) => {
       const io = req.app.get('io');
       if (io) {
         await notification.populate('user', 'name');
-        io.emit('newNotification', notification);
+        emitAdminNotification(io, 'newNotification', notification);
       }
 
-      const allReviews = await Review.find({ food: food._id });
-      food.ratingCount = allReviews.length;
-      food.ratingAverage =
-        allReviews.reduce((acc, item) => item.rating + acc, 0) / allReviews.length;
+      const ratingSummary = await recalculateFoodRating(food._id);
+      food.ratingCount = ratingSummary.ratingCount;
+      food.ratingAverage = ratingSummary.ratingAverage;
 
       const updatedFood = await food.save();
+      invalidateMenuCache();
       if (io) io.emit('foodUpdated', updatedFood);
       res.status(201).json({ message: 'Đã thêm đánh giá thành công', reviewId: review._id });
     } else {
@@ -159,6 +194,9 @@ export const createFoodReview = async (req, res) => {
 
 export const updateFoodReview = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id) || !mongoose.Types.ObjectId.isValid(req.params.reviewId)) {
+      return res.status(404).json({ message: 'Không tìm thấy đánh giá' });
+    }
     const { rating, comment, mediaUrls } = req.body;
     const review = await Review.findById(req.params.reviewId);
 
@@ -183,20 +221,23 @@ export const updateFoodReview = async (req, res) => {
     if (mediaUrls !== undefined) {
       review.images = Array.isArray(mediaUrls)
         ? mediaUrls
-            .filter((m) => m && typeof m.url === 'string' && m.url.startsWith('http'))
-            .map((m) => ({ url: m.url, type: m.type === 'video' ? 'video' : 'image' }))
+            .filter((m) => m && isValidMediaUrl(m.url))
+            .map((m) => ({ url: m.url.trim(), type: m.type === 'video' ? 'video' : 'image' }))
             .slice(0, 5)
         : [];
     }
 
     await review.save();
 
-    const allReviews = await Review.find({ food: req.params.id });
-    const food = await Food.findById(req.params.id);
+    const [ratingSummary, food] = await Promise.all([
+      recalculateFoodRating(req.params.id),
+      Food.findById(req.params.id),
+    ]);
     if (food) {
-      food.ratingCount = allReviews.length;
-      food.ratingAverage = allReviews.reduce((acc, item) => item.rating + acc, 0) / allReviews.length;
+      food.ratingCount = ratingSummary.ratingCount;
+      food.ratingAverage = ratingSummary.ratingAverage;
       await food.save();
+      invalidateMenuCache();
       const io = req.app.get('io');
       if (io) io.emit('foodUpdated', food);
     }
@@ -209,6 +250,9 @@ export const updateFoodReview = async (req, res) => {
 
 export const checkCanReview = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Food not found' });
+    }
     const completedOrders = await Order.countDocuments({
       user: req.user._id,
       orderStatus: 'completed',
@@ -236,9 +280,13 @@ export const checkCanReview = async (req, res) => {
 
 export const getFoodReviews = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Food not found' });
+    }
     const reviews = await Review.find({ food: req.params.id })
       .populate('user', 'name')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
     res.json(reviews);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -247,6 +295,9 @@ export const getFoodReviews = async (req, res) => {
 
 export const replyFoodReview = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id) || !mongoose.Types.ObjectId.isValid(req.params.reviewId)) {
+      return res.status(404).json({ message: 'Không tìm thấy đánh giá' });
+    }
     const { reply } = req.body;
     const review = await Review.findById(req.params.reviewId);
 
@@ -321,6 +372,7 @@ export const createFood = async (req, res) => {
     });
 
     const createdFood = await food.save();
+    invalidateMenuCache();
     const io = req.app.get('io');
     if (io) io.emit('foodAdded', createdFood);
     res.status(201).json(createdFood);
@@ -331,6 +383,9 @@ export const createFood = async (req, res) => {
 
 export const updateFood = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Không tìm thấy món ăn' });
+    }
     const {
       name,
       price,
@@ -369,6 +424,7 @@ export const updateFood = async (req, res) => {
       food.isVegetarian = isVegetarian ?? food.isVegetarian;
 
       const updatedFood = await food.save();
+      invalidateMenuCache();
       const io = req.app.get('io');
       if (io) io.emit('foodUpdated', updatedFood);
       res.json(updatedFood);
@@ -382,10 +438,14 @@ export const updateFood = async (req, res) => {
 
 export const deleteFood = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Không tìm thấy món ăn' });
+    }
     const food = await Food.findById(req.params.id);
     if (food) {
       food.isAvailable = false;
       const updatedFood = await food.save();
+      invalidateMenuCache();
       const io = req.app.get('io');
       if (io) io.emit('foodUpdated', updatedFood);
       res.json({ message: 'Da an mon an khoi thuc don', food: updatedFood });

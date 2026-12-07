@@ -1,70 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   Camera,
-  CheckCircle2,
-  Clock,
-  Edit3,
+  Gift,
   History,
-  Package,
-  ReceiptText,
-  Save,
+  Search,
   Truck,
   User,
   XCircle,
-  Gift,
-  Crown,
-  Diamond,
-  Search,
-  RotateCcw,
-  ShoppingCart,
-  ShieldAlert,
-  QrCode,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
-import { useAuth } from '../context/AuthContext';
-import { useCart } from '../context/CartContext';
-import axiosClient from '../api/axiosClient';
 import { toast } from 'react-toastify';
-import NutritionTargetCard from '../components/NutritionTargetCard';
+import { useAuth } from '../hooks/useAuth';
+import { useCart } from '../hooks/useCart';
+import axiosClient from '../api/axiosClient';
+import { compressImageClient } from '../utils/imageCompression';
 import VietQrModal from '../components/VietQrModal';
-import { ACTIVITY_LEVELS, GOALS, COMMON_ALLERGIES } from '../utils/nutritionCalculator';
-
-const orderSteps = [
-  { key: 'pending', label: 'Chờ xác nhận', icon: Clock },
-  { key: 'confirmed', label: 'Đã xác nhận', icon: CheckCircle2 },
-  { key: 'preparing', label: 'Đang chuẩn bị', icon: Package },
-  { key: 'shipping', label: 'Đang giao', icon: Truck },
-  { key: 'completed', label: 'Hoàn thành', icon: CheckCircle2 },
-];
-
-const statusLabels = {
-  pending: 'Chờ xác nhận',
-  confirmed: 'Đã xác nhận',
-  preparing: 'Đang chuẩn bị',
-  shipping: 'Đang giao',
-  completed: 'Hoàn thành',
-  cancelled: 'Đã hủy',
-};
-
-const statusClasses = {
-  pending: 'bg-amber-50 text-amber-700 border-amber-200',
-  confirmed: 'bg-blue-50 text-blue-700 border-blue-200',
-  preparing: 'bg-purple-50 text-purple-700 border-purple-200',
-  shipping: 'bg-orange-50 text-orange-700 border-orange-200',
-  completed: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  cancelled: 'bg-rose-50 text-rose-700 border-rose-200',
-};
-
-const formatCurrency = (value = 0) => `${Number(value).toLocaleString('vi-VN')}đ`;
-const formatDateTime = (value) =>
-  value ? new Date(value).toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' }) : '-';
-
-const getOrderUserId = (order) => {
-  if (!order?.user) return '';
-  return typeof order.user === 'string' ? order.user : order.user._id || order.user.id || '';
-};
+import { getOrderUserId, statusLabels } from '../components/profile/profileConstants';
+import { OrdersSection } from '../components/profile/OrderTrackingCard';
+import ProfileInfoTab from '../components/profile/ProfileInfoTab';
+import ProfileHealthTab from '../components/profile/ProfileHealthTab';
+import ProfileOffersTab from '../components/profile/ProfileOffersTab';
 
 const Profile = () => {
   const { user, updateUser } = useAuth();
@@ -72,7 +29,9 @@ const Profile = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const fileInputRef = useRef(null);
-  const initialTab = ['info', 'health', 'offers', 'tracking', 'history'].includes(searchParams.get('tab')) ? searchParams.get('tab') : 'health';
+  const initialTab = ['info', 'health', 'offers', 'tracking', 'history'].includes(searchParams.get('tab'))
+    ? searchParams.get('tab')
+    : 'health';
   const [activeTab, setActiveTab] = useState(initialTab);
   const [editing, setEditing] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -89,6 +48,7 @@ const Profile = () => {
     setSelectedBankOrderForQr(order);
     setIsBankQrModalOpen(true);
   };
+
   const [healthData, setHealthData] = useState({
     age: user?.healthProfile?.age || '',
     gender: user?.healthProfile?.gender || 'male',
@@ -142,16 +102,19 @@ const Profile = () => {
   }, [user?.name, user?.phone, user?.address]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user?._id) return undefined;
 
     let ignoreRequest = false;
+    const controller = new AbortController();
 
     const fetchOrders = async () => {
       try {
-        const { data } = await axiosClient.get('/orders/my-orders');
+        const { data } = await axiosClient.get('/orders/my-orders', { signal: controller.signal });
         if (!ignoreRequest) setOrders(data);
       } catch (error) {
-        if (!ignoreRequest) setMessage(error.response?.data?.message || 'Không thể tải đơn hàng.');
+        if (!ignoreRequest && error.name !== 'CanceledError' && error.code !== 'ERR_CANCELED') {
+          setMessage(error.response?.data?.message || 'Không thể tải đơn hàng.');
+        }
       } finally {
         if (!ignoreRequest) setOrdersLoading(false);
       }
@@ -159,12 +122,14 @@ const Profile = () => {
 
     const fetchUserData = async () => {
       try {
-        const { data } = await axiosClient.get('/auth/me');
-        if (!ignoreRequest && (data.totalSpent !== user.totalSpent || data.tier !== user.tier)) {
+        const { data } = await axiosClient.get('/auth/me', { signal: controller.signal });
+        if (!ignoreRequest) {
           updateUser({ totalSpent: data.totalSpent, tier: data.tier });
         }
       } catch (error) {
-        if (!ignoreRequest) console.error("Lỗi khi cập nhật thông tin thành viên:", error);
+        if (!ignoreRequest && error.name !== 'CanceledError' && error.code !== 'ERR_CANCELED') {
+          console.error('Lỗi khi cập nhật thông tin thành viên:', error);
+        }
       }
     };
 
@@ -173,15 +138,19 @@ const Profile = () => {
 
     return () => {
       ignoreRequest = true;
+      controller.abort();
     };
-
-  }, [user?._id]);
+  }, [user?._id, updateUser]);
 
   useEffect(() => {
-    if (!user?._id) return;
+    if (!user?._id) return undefined;
 
     const baseUrl = import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL.replace(/\/api\/?$/, '') : '';
-    const socket = io(baseUrl || window.location.origin);
+    const token = localStorage.getItem('token');
+    if (!token) return undefined;
+    const socket = io(baseUrl || window.location.origin, {
+      auth: { token },
+    });
 
     const upsertOwnOrder = (incomingOrder) => {
       if (getOrderUserId(incomingOrder) !== user._id) return;
@@ -205,12 +174,12 @@ const Profile = () => {
 
   const trackingOrders = useMemo(
     () => orders.filter((order) => ['pending', 'confirmed', 'preparing', 'shipping'].includes(order.orderStatus)),
-    [orders]
+    [orders],
   );
 
   const cleanTrackingSearchQuery = useMemo(
     () => trackingSearch.trim().toLowerCase().replace(/^#/, ''),
-    [trackingSearch]
+    [trackingSearch],
   );
 
   const filteredTrackingOrders = useMemo(() => {
@@ -219,13 +188,13 @@ const Profile = () => {
       (order) =>
         order._id.toLowerCase().includes(cleanTrackingSearchQuery) ||
         order._id.slice(-8).toLowerCase().includes(cleanTrackingSearchQuery) ||
-        order.items.some((item) => item.name.toLowerCase().includes(cleanTrackingSearchQuery))
+        order.items.some((item) => item.name.toLowerCase().includes(cleanTrackingSearchQuery)),
     );
   }, [trackingOrders, cleanTrackingSearchQuery]);
 
   const cleanSearchQuery = useMemo(
     () => historySearch.trim().toLowerCase().replace(/^#/, ''),
-    [historySearch]
+    [historySearch],
   );
 
   const historyOrders = useMemo(() => {
@@ -236,7 +205,7 @@ const Profile = () => {
       (order) =>
         order._id.toLowerCase().includes(cleanSearchQuery) ||
         order._id.slice(-8).toLowerCase().includes(cleanSearchQuery) ||
-        order.items.some((item) => item.name.toLowerCase().includes(cleanSearchQuery))
+        order.items.some((item) => item.name.toLowerCase().includes(cleanSearchQuery)),
     );
   }, [orders, historyFilter, cleanSearchQuery]);
 
@@ -246,7 +215,7 @@ const Profile = () => {
       (order) =>
         order._id.toLowerCase().includes(cleanSearchQuery) ||
         order._id.slice(-8).toLowerCase().includes(cleanSearchQuery) ||
-        order.items.some((item) => item.name.toLowerCase().includes(cleanSearchQuery))
+        order.items.some((item) => item.name.toLowerCase().includes(cleanSearchQuery)),
     );
   }, [trackingOrders, cleanSearchQuery]);
 
@@ -270,13 +239,11 @@ const Profile = () => {
         ? healthData.allergies.split(',').map((item) => item.trim()).filter(Boolean)
         : [];
 
-      const payload = {
+      const { data } = await axiosClient.put('/auth/health-profile', {
         ...healthData,
         conditions,
         allergies,
-      };
-
-      const { data } = await axiosClient.put('/auth/health-profile', payload);
+      });
       updateUser({ healthProfile: data });
       setMessage('Đã cập nhật hồ sơ sức khỏe và tự động tính toán lại chỉ số dinh dưỡng.');
       setEditing(false);
@@ -289,11 +256,12 @@ const Profile = () => {
     const file = event.target.files[0];
     if (!file) return;
 
-    const formData = new FormData();
-    formData.append('image', file);
-
     setUploading(true);
     try {
+      const compressed = await compressImageClient(file, { maxWidth: 400, quality: 0.85 });
+      const formData = new FormData();
+      formData.append('image', compressed);
+
       const { data } = await axiosClient.post('/upload/avatar', formData);
       await axiosClient.put('/auth/profile', { avatar: data.url });
       updateUser({ avatar: data.url });
@@ -411,381 +379,31 @@ const Profile = () => {
         </aside>
 
         <main className="space-y-5">
-
           {activeTab === 'info' && (
-            <>
-              <section className="rounded-3xl border border-gray-100 bg-white p-8 shadow-3d">
-                <div className="mb-6 flex items-center justify-between border-b pb-4">
-                  <h3 className="flex items-center gap-2 text-2xl font-bold text-dark">
-                    <User className="text-primary" />
-                    Thông tin cá nhân
-                  </h3>
-                </div>
-                <form onSubmit={handleUpdateInfo} className="space-y-4">
-                  <div className="grid gap-4 md:grid-cols-2">
-                    <HealthInput label="Họ và tên" value={infoData.name} onChange={(value) => setInfoData({ ...infoData, name: value })} required />
-                    <HealthInput label="Số điện thoại" value={infoData.phone} onChange={(value) => setInfoData({ ...infoData, phone: value })} />
-                    <div className="md:col-span-2">
-                      <HealthInput label="Địa chỉ" value={infoData.address} onChange={(value) => setInfoData({ ...infoData, address: value })} />
-                    </div>
-                    <div className="md:col-span-2">
-                      <label className="block">
-                        <span className="mb-1 block text-sm font-semibold text-gray-700">Email (Không thể thay đổi)</span>
-                        <input
-                          type="email"
-                          value={user?.email}
-                          disabled
-                          className="w-full rounded-xl border bg-gray-50 px-4 py-2 text-gray-500 outline-none cursor-not-allowed"
-                        />
-                      </label>
-                    </div>
-                  </div>
-                  <button type="submit" className="rounded-xl bg-primary px-6 py-2 font-bold text-white transition-colors hover:bg-primary-dark shadow-md shadow-primary-light">
-                    Lưu thông tin
-                  </button>
-                </form>
-              </section>
-              <section className="rounded-3xl border border-gray-100 bg-white p-8 shadow-3d">
-                <h3 className="mb-6 border-b pb-4 text-2xl font-bold text-dark">Thay đổi mật khẩu</h3>
-                <form onSubmit={handleChangePassword} className="grid gap-4 md:grid-cols-3">
-                  <HealthInput label="Mật khẩu hiện tại" type="password" value={passwordForm.currentPassword} onChange={(value) => setPasswordForm({ ...passwordForm, currentPassword: value })} required />
-                  <HealthInput label="Mật khẩu mới" type="password" value={passwordForm.newPassword} onChange={(value) => setPasswordForm({ ...passwordForm, newPassword: value })} required />
-                  <HealthInput label="Xác nhận mật khẩu" type="password" value={passwordForm.confirmPassword} onChange={(value) => setPasswordForm({ ...passwordForm, confirmPassword: value })} required />
-                  <div className="md:col-span-3">
-                    <button type="submit" className="rounded-xl bg-dark px-6 py-2 font-bold text-white transition-colors hover:bg-slate-700">
-                      Cập nhật mật khẩu
-                    </button>
-                  </div>
-                </form>
-              </section>
-            </>
+            <ProfileInfoTab
+              userEmail={user?.email}
+              infoData={infoData}
+              setInfoData={setInfoData}
+              onSubmitInfo={handleUpdateInfo}
+              passwordForm={passwordForm}
+              setPasswordForm={setPasswordForm}
+              onSubmitPassword={handleChangePassword}
+            />
           )}
 
           {activeTab === 'health' && (
-            <div className="space-y-6">
-
-              <NutritionTargetCard healthProfile={user?.healthProfile} />
-
-              <section className="rounded-3xl border border-gray-100 bg-white p-8 shadow-3d">
-                <div className="mb-6 flex items-center justify-between border-b pb-4">
-                  <div>
-                    <h3 className="flex items-center gap-2 text-2xl font-bold text-dark">
-                      <Activity className="text-primary" />
-                      Thông Số Thể Trạng & Hồ Sơ Dinh Dưỡng
-                    </h3>
-                    <p className="text-xs text-gray-500 mt-0.5">Dữ liệu được bảo mật và dùng để cá nhân hóa thực đơn & cảnh báo an toàn</p>
-                  </div>
-                  <button
-                    onClick={() => setEditing(!editing)}
-                    className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold border border-gray-200 transition-colors hover:border-primary hover:text-primary"
-                  >
-                    {editing ? <><Save size={16} /> Đang sửa</> : <><Edit3 size={16} /> Cập nhật hồ sơ</>}
-                  </button>
-                </div>
-
-                {editing ? (
-                  <form onSubmit={handleUpdate} className="space-y-5">
-                    <div className="grid gap-4 md:grid-cols-3">
-                      <HealthInput
-                        label="Tuổi"
-                        value={healthData.age}
-                        onChange={(value) => setHealthData({ ...healthData, age: value })}
-                        required
-                        type="number"
-                      />
-                      <HealthInput
-                        label="Cân nặng (kg)"
-                        value={healthData.weight}
-                        onChange={(value) => setHealthData({ ...healthData, weight: value })}
-                        required
-                        type="number"
-                      />
-                      <HealthInput
-                        label="Chiều cao (cm)"
-                        value={healthData.height}
-                        onChange={(value) => setHealthData({ ...healthData, height: value })}
-                        required
-                        type="number"
-                      />
-                    </div>
-
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <label className="block">
-                        <span className="mb-1 block text-sm font-semibold text-gray-700">Giới tính sinh học</span>
-                        <select
-                          value={healthData.gender}
-                          onChange={(e) => setHealthData({ ...healthData, gender: e.target.value })}
-                          className="w-full rounded-xl border border-gray-200 bg-white px-4 py-2 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                        >
-                          <option value="male">Nam (Male)</option>
-                          <option value="female">Nữ (Female)</option>
-                        </select>
-                      </label>
-
-                      <label className="block">
-                        <span className="mb-1 block text-sm font-semibold text-gray-700">Mức độ vận động thể chất</span>
-                        <select
-                          value={healthData.activityLevel}
-                          onChange={(e) => setHealthData({ ...healthData, activityLevel: e.target.value })}
-                          className="w-full rounded-xl border border-gray-200 bg-white px-4 py-2 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                        >
-                          {ACTIVITY_LEVELS.map((act) => (
-                            <option key={act.value} value={act.value}>
-                              {act.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    </div>
-
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <label className="block">
-                        <span className="mb-1 block text-sm font-semibold text-gray-700">Mục tiêu dinh dưỡng</span>
-                        <select
-                          value={healthData.goal}
-                          onChange={(e) => setHealthData({ ...healthData, goal: e.target.value })}
-                          className="w-full rounded-xl border border-gray-200 bg-white px-4 py-2 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                        >
-                          {GOALS.map((g) => (
-                            <option key={g.value} value={g.value}>
-                              {g.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
-                      <label className="block">
-                        <span className="mb-1 block text-sm font-semibold text-gray-700">Chế độ ăn ưa thích</span>
-                        <select
-                          value={healthData.dietType}
-                          onChange={(e) => setHealthData({ ...healthData, dietType: e.target.value })}
-                          className="w-full rounded-xl border border-gray-200 bg-white px-4 py-2 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                        >
-                          <option value="Bình thường">Bình thường (Đa dạng)</option>
-                          <option value="Ăn chay">Ăn chay (Vegetarian)</option>
-                          <option value="Eat clean">Eat Clean / Healthy</option>
-                          <option value="Low carb / Keto">Low Carb / Keto</option>
-                          <option value="Tiểu đường">Thực đơn cho người tiểu đường</option>
-                        </select>
-                      </label>
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="block text-sm font-semibold text-gray-700">
-                          Dị ứng thực phẩm (Hệ thống sẽ tự động cảnh báo khi thêm món vào giỏ)
-                        </span>
-                        <span className="text-xs text-rose-500 font-medium flex items-center gap-1">
-                          <ShieldAlert size={14} /> Tự động cảnh báo
-                        </span>
-                      </div>
-                      <input
-                        type="text"
-                        placeholder="Nhập dị ứng (phân tách bằng dấu phẩy, ví dụ: Tôm, Đậu phộng...)"
-                        className="w-full rounded-xl border px-4 py-2 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                        value={healthData.allergies}
-                        onChange={(e) => setHealthData({ ...healthData, allergies: e.target.value })}
-                      />
-
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        <span className="text-[11px] text-gray-400">Chọn nhanh:</span>
-                        {COMMON_ALLERGIES.map((item) => {
-                          const isSelected = healthData.allergies.toLowerCase().includes(item.toLowerCase().split(' ')[0]);
-                          return (
-                            <button
-                              type="button"
-                              key={item}
-                              onClick={() => {
-                                const current = healthData.allergies ? healthData.allergies.split(',').map((s) => s.trim()).filter(Boolean) : [];
-                                if (!current.includes(item)) {
-                                  setHealthData({ ...healthData, allergies: [...current, item].join(', ') });
-                                }
-                              }}
-                              className={`text-[11px] px-2.5 py-1 rounded-lg border transition-all ${
-                                isSelected
-                                  ? 'bg-rose-500 text-white border-rose-500 font-semibold'
-                                  : 'bg-gray-50 hover:bg-rose-50 text-gray-600 border-gray-200'
-                              }`}
-                            >
-                              + {item}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <label className="block">
-                      <span className="mb-1 block text-sm font-semibold text-gray-700">Bệnh lý nền hoặc lưu ý y tế</span>
-                      <textarea
-                        rows="2"
-                        placeholder="Ví dụ: Tiểu đường type 2, cao huyết áp, đau dạ dày, gout..."
-                        className="w-full rounded-xl border px-4 py-2 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                        value={healthData.conditions}
-                        onChange={(event) => setHealthData({ ...healthData, conditions: event.target.value })}
-                      />
-                    </label>
-
-                    <div className="pt-2 flex gap-3">
-                      <button
-                        type="submit"
-                        className="rounded-xl bg-primary px-6 py-2.5 font-bold text-white transition-colors hover:bg-primary-dark shadow-md shadow-primary-light"
-                      >
-                        Lưu và Tính toán lại chỉ số
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditing(false)}
-                        className="rounded-xl border border-gray-200 px-5 py-2.5 font-medium text-gray-600 hover:bg-gray-50"
-                      >
-                        Hủy
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <div className="space-y-6">
-                    <div className="grid gap-4 md:grid-cols-3">
-                      <ProfileInfo
-                        label="Tuổi & Giới tính"
-                        value={healthData.age ? `${healthData.age} tuổi (${healthData.gender === 'female' ? 'Nữ' : 'Nam'})` : 'Chưa cập nhật'}
-                      />
-                      <ProfileInfo
-                        label="Chỉ số cơ thể"
-                        value={healthData.weight && healthData.height ? `${healthData.weight}kg / ${healthData.height}cm` : 'Chưa cập nhật'}
-                      />
-                      <ProfileInfo
-                        label="Mức độ vận động"
-                        value={ACTIVITY_LEVELS.find((a) => a.value === healthData.activityLevel)?.label || 'Ít vận động'}
-                      />
-                    </div>
-
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <ProfileInfo
-                        label="Mục tiêu sức khỏe"
-                        value={GOALS.find((g) => g.value === healthData.goal)?.label || healthData.goal || 'Duy trì cân nặng'}
-                      />
-                      <ProfileInfo
-                        label="Chế độ ăn ưa chuộng"
-                        value={healthData.dietType || 'Bình thường'}
-                      />
-                    </div>
-
-                    <div className="p-4 rounded-2xl bg-rose-50/70 border border-rose-200/80">
-                      <div className="flex items-center gap-2 text-rose-700 font-bold text-sm mb-2">
-                        <ShieldAlert size={18} />
-                        Dị ứng thực phẩm đăng ký:
-                      </div>
-                      {user?.healthProfile?.allergies?.length ? (
-                        <div className="flex flex-wrap gap-2">
-                          {user.healthProfile.allergies.map((alg, idx) => (
-                            <span
-                              key={idx}
-                              className="px-3 py-1 rounded-full text-xs font-bold bg-white text-rose-700 border border-rose-200 shadow-sm"
-                            >
-                              ⚠️ {alg}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <p className="text-xs text-rose-600">Bạn chưa đăng ký danh mục dị ứng nào. Nhấn "Cập nhật hồ sơ" để thêm.</p>
-                      )}
-                    </div>
-
-                    <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200/80">
-                      <p className="text-xs font-bold text-amber-800 uppercase tracking-wider mb-1">Bệnh lý nền / Lưu ý dinh dưỡng:</p>
-                      <p className="text-sm font-medium text-amber-900">
-                        {user?.healthProfile?.conditions?.length
-                          ? user.healthProfile.conditions.join(', ')
-                          : 'Không có lưu ý đặc biệt'}
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </section>
-            </div>
+            <ProfileHealthTab
+              healthProfile={user?.healthProfile}
+              healthData={healthData}
+              setHealthData={setHealthData}
+              editing={editing}
+              setEditing={setEditing}
+              onSubmitHealth={handleUpdate}
+            />
           )}
 
           {activeTab === 'offers' && (
-            <section className="rounded-3xl border border-gray-100 bg-white p-8 shadow-3d">
-              <div className="mb-6 border-b pb-4">
-                <h3 className="flex items-center gap-2 text-2xl font-bold text-dark">
-                  <Gift className="text-primary" />
-                  Ưu đãi của tôi
-                </h3>
-              </div>
-
-              <div className="flex flex-col md:flex-row gap-6 mb-8">
-                <div className={`flex-1 rounded-3xl p-6 relative overflow-hidden ${
-                  user?.tier === 'Kim Cương' ? 'bg-gradient-to-br from-violet-50 to-violet-100 border border-violet-200' :
-                  user?.tier === 'Vàng' ? 'bg-gradient-to-br from-amber-50 to-amber-100 border border-amber-200' :
-                  'bg-gradient-to-br from-emerald-50 to-emerald-100 border border-emerald-200'
-                }`}>
-                  <div className="relative z-10 flex items-center justify-between">
-                    <div>
-                      <p className="text-sm font-bold text-gray-500 mb-1">Hạng hiện tại</p>
-                      <h4 className={`text-3xl font-black ${
-                        user?.tier === 'Kim Cương' ? 'text-violet-700' :
-                        user?.tier === 'Vàng' ? 'text-amber-600' :
-                        'text-emerald-700'
-                      }`}>{user?.tier || 'Thành viên'}</h4>
-                    </div>
-                    <div className={`w-16 h-16 rounded-full flex items-center justify-center ${
-                      user?.tier === 'Kim Cương' ? 'bg-violet-200 text-violet-600' :
-                      user?.tier === 'Vàng' ? 'bg-amber-200 text-amber-600' :
-                      'bg-emerald-200 text-emerald-600'
-                    }`}>
-                      {user?.tier === 'Kim Cương' ? <Diamond size={32} /> : user?.tier === 'Vàng' ? <Crown size={32} /> : <User size={32} />}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex-1 rounded-3xl p-6 bg-gray-50 border border-gray-100 flex flex-col justify-center">
-                  <p className="text-sm font-bold text-gray-500 mb-2">Tổng chi tiêu tích luỹ</p>
-                  <p className="text-3xl font-black text-dark mb-3">{formatCurrency(user?.totalSpent || 0)}</p>
-
-                  {user?.tier === 'Kim Cương' ? (
-                    <div className="text-sm font-semibold text-violet-600">Bạn đã đạt hạng cao nhất!</div>
-                  ) : (
-                    <div>
-                      <div className="h-2 w-full bg-gray-200 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full ${user?.tier === 'Vàng' ? 'bg-violet-500' : 'bg-amber-500'}`}
-                          style={{ width: `${Math.min(100, ((user?.totalSpent || 0) / (user?.tier === 'Vàng' ? 20000000 : 5000000)) * 100)}%` }}
-                        ></div>
-                      </div>
-                      <p className="text-xs text-gray-500 mt-2">
-                        Còn {formatCurrency((user?.tier === 'Vàng' ? 20000000 : 5000000) - (user?.totalSpent || 0))} nữa để lên hạng {user?.tier === 'Vàng' ? 'Kim Cương' : 'Vàng'}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <h4 className="text-xl font-bold text-dark mb-4">Quyền lợi của bạn</h4>
-              <ul className="space-y-3">
-                <li className="flex gap-3 text-sm text-gray-700">
-                  <CheckCircle2 className="mt-0.5 flex-none text-emerald-500" size={17} />
-                  <span>Theo dõi lịch sử đơn hàng, tích luỹ chi tiêu.</span>
-                </li>
-                {user?.tier === 'Vàng' && (
-                  <li className="flex gap-3 text-sm text-gray-700 font-semibold">
-                    <CheckCircle2 className="mt-0.5 flex-none text-amber-500" size={17} />
-                    <span>Giảm 5% cho tất cả đơn hàng thanh toán.</span>
-                  </li>
-                )}
-                {user?.tier === 'Kim Cương' && (
-                  <li className="flex gap-3 text-sm text-gray-700 font-semibold">
-                    <CheckCircle2 className="mt-0.5 flex-none text-violet-500" size={17} />
-                    <span>Giảm 10% cho tất cả đơn hàng thanh toán.</span>
-                  </li>
-                )}
-              </ul>
-
-              <div className="mt-8 text-center">
-                <Link to="/offers" className="inline-flex items-center gap-2 rounded-xl bg-gray-100 px-5 py-2 font-bold text-gray-700 transition hover:bg-gray-200">
-                  Xem chi tiết hạng mức
-                </Link>
-              </div>
-            </section>
+            <ProfileOffersTab tier={user?.tier} totalSpent={user?.totalSpent || 0} />
           )}
 
           {activeTab === 'tracking' && (
@@ -836,7 +454,6 @@ const Profile = () => {
 
           {activeTab === 'history' && (
             <section className="space-y-4">
-
               <div className="rounded-3xl border border-gray-100 bg-white p-5 shadow-sm">
                 <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
                   <div>
@@ -844,7 +461,6 @@ const Profile = () => {
                     <p className="text-sm text-gray-500">Xem lại các đơn đã hoàn thành hoặc đã hủy.</p>
                   </div>
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-
                     <div className="relative">
                       <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
                       <input
@@ -936,190 +552,4 @@ const Profile = () => {
   );
 };
 
-const HealthInput = ({ label, value, onChange, required = false, type = 'text' }) => (
-  <label className="block">
-    <span className="mb-1 block text-sm font-semibold text-gray-700">
-      {label} {required && <span className="text-red-500">*</span>}
-    </span>
-    <input
-      type={type}
-      required={required}
-      className="w-full rounded-xl border px-4 py-2 outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-      value={value}
-      onChange={(event) => onChange(event.target.value)}
-    />
-  </label>
-);
-
-const ProfileInfo = ({ label, value, tone = 'gray' }) => {
-  const tones = tone === 'red' ? 'border-red-100 bg-red-50 text-red-700' : 'bg-gray-50 text-dark';
-  return (
-    <div className={`rounded-2xl p-4 ${tones}`}>
-      <p className="mb-1 text-sm text-gray-500">{label}</p>
-      <p className="text-lg font-bold">{value}</p>
-    </div>
-  );
-};
-
-const OrdersSection = ({ title, loading, orders, emptyTitle, emptyDescription, onCancelOrder, onReorder, onViewBankQr }) => (
-  <section className="rounded-3xl border border-gray-100 bg-white p-6 shadow-3d">
-    {title && <h3 className="mb-5 text-2xl font-bold text-dark">{title}</h3>}
-    {loading ? (
-      <div className="py-16 text-center text-gray-500">Đang tải đơn hàng...</div>
-    ) : orders.length === 0 ? (
-      <div className="rounded-2xl border border-dashed border-gray-200 bg-gray-50 px-6 py-12 text-center">
-        <ReceiptText className="mx-auto mb-3 text-gray-400" size={34} />
-        <p className="font-bold text-dark">{emptyTitle}</p>
-        <p className="mx-auto mt-1 max-w-md text-sm text-gray-500">{emptyDescription}</p>
-        <Link to="/foods" className="mt-5 inline-flex rounded-xl bg-primary px-5 py-2 font-bold text-white hover:bg-primary-dark transition-colors shadow-md shadow-primary-light">
-          Xem thực đơn
-        </Link>
-      </div>
-    ) : (
-      <div className="space-y-5">
-        {orders.map((order) => (
-          <OrderCard
-            key={order._id}
-            order={order}
-            onCancelOrder={onCancelOrder}
-            onReorder={onReorder}
-            onViewBankQr={onViewBankQr}
-          />
-        ))}
-      </div>
-    )}
-  </section>
-);
-
-const OrderCard = ({ order, onCancelOrder, onReorder, onViewBankQr }) => {
-  const currentStepIndex = Math.max(0, orderSteps.findIndex((step) => step.key === order.orderStatus));
-  const isCancelled = order.orderStatus === 'cancelled';
-  const isCompleted = order.orderStatus === 'completed';
-  const isHistory = isCancelled || isCompleted;
-
-  return (
-    <div className={`rounded-2xl border p-5 shadow-sm transition-all ${isCancelled ? 'border-rose-100 bg-rose-50/70' : 'border-gray-100 bg-white'}`}>
-      <div className="flex flex-col justify-between gap-4 border-b pb-4 md:flex-row md:items-start">
-        <div>
-          <p className="text-sm text-gray-500">
-            Mã đơn: <span className="font-mono font-bold text-dark">#{order._id.slice(-8).toUpperCase()}</span>
-          </p>
-          <p className="mt-1 text-sm text-gray-500">Ngày đặt: {formatDateTime(order.createdAt)}</p>
-          <p className="mt-1 text-sm text-gray-500">Giao tới: {order.shippingAddress}</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 md:justify-end">
-          <StatusBadge status={order.orderStatus} />
-
-          {order.paymentMethod === 'BANK' && order.paymentStatus === 'unpaid' && !isCancelled && (
-            <button
-              type="button"
-              onClick={() => onViewBankQr && onViewBankQr(order)}
-              className="flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-800 shadow-sm hover:bg-emerald-100 hover:border-emerald-400 transition-all active:scale-95"
-              title="Mở mã QR VietQR MB Bank có sẵn số tiền đơn hàng để quét thanh toán"
-            >
-              <QrCode size={13} className="text-emerald-700" />
-              Mã QR thanh toán
-            </button>
-          )}
-          {order.orderStatus === 'pending' && (
-            order.paymentStatus === 'paid' ? (
-              <span className="rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-xs font-semibold text-amber-700" title="Đơn đã thanh toán online. Vui lòng liên hệ hotline để hỗ trợ hủy & hoàn tiền.">
-                Đã thanh toán (Liên hệ hủy)
-              </span>
-            ) : (
-              <button onClick={() => onCancelOrder(order._id)} className="rounded-full border border-red-200 px-3 py-1 text-xs font-bold text-red-600 hover:bg-red-50">
-                Hủy đơn
-              </button>
-            )
-          )}
-
-          {isHistory && onReorder && (
-            <button
-              onClick={() => onReorder(order.items)}
-              title="Thêm tất cả món vào giỏ hàng và chuyển sang trang giỏ"
-              className="flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary-light/40 px-3 py-1 text-xs font-bold text-primary transition-all hover:bg-primary hover:text-white hover:shadow-md active:scale-95"
-            >
-              <RotateCcw size={12} />
-              Mua lại
-            </button>
-          )}
-        </div>
-      </div>
-
-      {!isCancelled && order.orderStatus !== 'completed' && (
-        <div className="my-5 grid gap-3 md:grid-cols-5">
-          {orderSteps.map((step, index) => {
-            const Icon = step.icon;
-            const done = index <= currentStepIndex;
-            return (
-              <div key={step.key} className={`rounded-2xl border p-3 text-center ${done ? 'border-primary/30 bg-primary-light/50 text-primary' : 'border-gray-100 bg-gray-50 text-gray-400'}`}>
-                <Icon className="mx-auto mb-2" size={18} />
-                <p className="text-xs font-bold">{step.label}</p>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <div className="mt-4 space-y-3">
-        {order.items.map((item, index) => (
-          <div key={`${order._id}-${index}`} className="flex items-center justify-between gap-4 text-sm">
-            <div className="flex min-w-0 items-center gap-3">
-              <img
-                src={item.image || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?q=80&w=800&auto=format&fit=crop'}
-                onError={(event) => {
-                  event.currentTarget.onerror = null;
-                  event.currentTarget.src = 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?q=80&w=800&auto=format&fit=crop';
-                }}
-                alt={item.name}
-                className="h-12 w-12 rounded-xl object-cover"
-              />
-              <div className="min-w-0">
-                <p className="truncate font-bold">{item.name}</p>
-                <p className="text-gray-500">Số lượng: {item.quantity}</p>
-              </div>
-            </div>
-            <span className="shrink-0 font-bold text-gray-700">{formatCurrency(item.price * item.quantity)}</span>
-          </div>
-        ))}
-      </div>
-
-      <div className={`mt-5 rounded-2xl p-4 text-sm ${isCancelled ? 'bg-rose-100/70' : 'bg-gray-50'}`}>
-        <div className="grid gap-3 md:grid-cols-3">
-          <OrderMeta label="Thanh toán" value={order.paymentMethod} />
-          <OrderMeta label="Trạng thái phí" value={order.paymentStatus === 'paid' ? 'Đã thanh toán' : 'Chưa thanh toán'} />
-          <div className="flex items-center justify-between md:block md:text-right">
-            <p className="text-gray-500">Tổng tiền</p>
-            <p className="text-xl font-extrabold text-primary">{formatCurrency(order.totalAmount)}</p>
-          </div>
-        </div>
-
-        {isCompleted && onReorder && (
-          <button
-            onClick={() => onReorder(order.items)}
-            className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl border border-primary/30 bg-white py-2.5 text-sm font-bold text-primary transition-all hover:bg-primary hover:text-white hover:shadow-lg active:scale-[0.98]"
-          >
-            <ShoppingCart size={16} />
-            Đặt lại đơn hàng này
-          </button>
-        )}
-      </div>
-    </div>
-  );
-};
-
-const StatusBadge = ({ status }) => (
-  <span className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-bold ${statusClasses[status] || 'border-gray-200 bg-gray-50 text-gray-600'}`}>
-    {statusLabels[status] || status}
-  </span>
-);
-
-const OrderMeta = ({ label, value }) => (
-  <div className="flex items-center justify-between md:block">
-    <p className="text-gray-500">{label}</p>
-    <p className="font-bold text-dark">{value}</p>
-  </div>
-);
-
 export default Profile;
-

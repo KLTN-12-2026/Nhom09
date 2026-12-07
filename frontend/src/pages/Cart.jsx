@@ -1,5 +1,5 @@
-import { useCart } from '../context/CartContext';
-import { useAuth } from '../context/AuthContext';
+import { useCart } from '../hooks/useCart';
+import { useAuth } from '../hooks/useAuth';
 import { Link, Navigate } from 'react-router-dom';
 import { Trash2, ArrowRight, ShoppingBag, Plus, Minus, Tag } from 'lucide-react';
 

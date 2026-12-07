@@ -1,10 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import axiosClient from '../api/axiosClient';
 import { Search, ShoppingCart, X, Heart } from 'lucide-react';
-import { useCart } from '../context/CartContext';
-import { useAuth } from '../context/AuthContext';
-import { useFavorite } from '../context/FavoriteContext';
+import { useCart } from '../hooks/useCart';
+import { useAuth } from '../hooks/useAuth';
+import { useFavorite } from '../hooks/useFavorite';
 
 const Foods = () => {
   const { user } = useAuth();
@@ -18,28 +18,27 @@ const Foods = () => {
   const [foods, setFoods] = useState([]);
   const [categories, setCategories] = useState([]);
   const [searchTerm, setSearchTerm] = useState(keywordParam);
-  const [prevKeyword, setPrevKeyword] = useState(keywordParam);
   const [loading, setLoading] = useState(true);
   const [isSwitchingCategory, setIsSwitchingCategory] = useState(false);
-
-  if (keywordParam !== prevKeyword) {
-    setPrevKeyword(keywordParam);
-    setSearchTerm(keywordParam);
-  }
+  const hasLoadedFoodsRef = useRef(false);
 
   const returnToFoodsQuery = searchParams.toString();
   const returnToFoods = returnToFoodsQuery ? `/foods?${returnToFoodsQuery}` : '/foods';
 
   useEffect(() => {
-    let isMounted = true;
-    axiosClient.get('/categories')
+    const controller = new AbortController();
+    axiosClient.get('/categories', { signal: controller.signal })
       .then(({ data }) => {
-        if (isMounted) setCategories(data);
+        setCategories(data);
       })
-      .catch((err) => console.error('Lỗi khi tải danh mục:', err));
+      .catch((err) => {
+        if (err.name !== 'CanceledError' && err.code !== 'ERR_CANCELED') {
+          console.error('Lỗi khi tải danh mục:', err);
+        }
+      });
 
     return () => {
-      isMounted = false;
+      controller.abort();
     };
   }, []);
 
@@ -63,11 +62,15 @@ const Foods = () => {
   }, [searchTerm, keywordParam, setSearchParams]);
 
   useEffect(() => {
+    const controller = new AbortController();
     let cancelled = false;
 
     const fetchFoods = async () => {
-      setLoading(foods.length === 0);
-      setIsSwitchingCategory(foods.length > 0);
+      if (hasLoadedFoodsRef.current) {
+        setIsSwitchingCategory(true);
+      } else {
+        setLoading(true);
+      }
 
       try {
         const params = new URLSearchParams();
@@ -75,13 +78,18 @@ const Foods = () => {
         if (keywordParam) params.set('keyword', keywordParam);
 
         const query = params.toString();
-        const { data } = await axiosClient.get(query ? `/foods?${query}` : '/foods');
+        const { data } = await axiosClient.get(query ? `/foods?${query}` : '/foods', {
+          signal: controller.signal,
+        });
 
         if (!cancelled) {
+          hasLoadedFoodsRef.current = true;
           setFoods(data);
         }
       } catch (error) {
-        if (!cancelled) console.error('Lỗi khi tải món ăn:', error);
+        if (!cancelled && error.name !== 'CanceledError' && error.code !== 'ERR_CANCELED') {
+          console.error('Lỗi khi tải món ăn:', error);
+        }
       } finally {
         if (!cancelled) {
           setLoading(false);
@@ -94,8 +102,8 @@ const Foods = () => {
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-
   }, [categorySlugParam, keywordParam]);
 
   const handleCategorySelect = (slug) => {

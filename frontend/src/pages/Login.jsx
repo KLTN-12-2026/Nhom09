@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'react-toastify';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../hooks/useAuth';
 import { useNavigate, Link, useLocation } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 
@@ -71,6 +71,14 @@ const Login = () => {
     if (!GOOGLE_CLIENT_ID) return undefined;
     let isSubscribed = true;
     let pollInterval = null;
+
+    if (!window.google?.accounts?.id && !document.querySelector('script[src="https://accounts.google.com/gsi/client"]')) {
+      const gsiScript = document.createElement('script');
+      gsiScript.src = 'https://accounts.google.com/gsi/client';
+      gsiScript.async = true;
+      gsiScript.defer = true;
+      document.head.appendChild(gsiScript);
+    }
 
     const renderGoogleBtn = () => {
       if (!isSubscribed || !googleButtonRef.current || !window.google?.accounts?.id) return false;

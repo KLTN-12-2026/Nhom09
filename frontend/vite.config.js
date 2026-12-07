@@ -1,25 +1,31 @@
-import { defineConfig } from 'vite'
-import react from '@vitejs/plugin-react'
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
 
-// https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
   build: {
-    // Tối ưu chunk splitting để giảm bundle size
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('react') || id.includes('react-dom') || id.includes('react-router-dom')) {
-              return 'vendor-react';
-            }
-            if (id.includes('lucide-react') || id.includes('react-toastify')) {
-              return 'vendor-ui';
-            }
-            if (id.includes('axios') || id.includes('socket.io-client')) {
-              return 'vendor-network';
-            }
+          if (!id.includes('node_modules')) return undefined;
+          const normalized = id.replace(/\\/g, '/');
+
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
+            return 'vendor-react';
           }
+          if (/\/node_modules\/(react-router|react-router-dom)\//.test(normalized)) {
+            return 'vendor-router';
+          }
+          if (/\/node_modules\/(lucide-react|react-toastify)\//.test(normalized)) {
+            return 'vendor-ui';
+          }
+          if (/\/node_modules\/framer-motion\//.test(normalized)) {
+            return 'vendor-motion';
+          }
+          if (/\/node_modules\/(axios|socket\.io-client|engine\.io-client)\//.test(normalized)) {
+            return 'vendor-network';
+          }
+          return undefined;
         },
       },
     },
@@ -30,18 +36,14 @@ export default defineConfig({
     port: 5173,
     hmr: { overlay: true },
     headers: {
-      // Cho phép cửa sổ Google Sign-In popup giao tiếp với window cha mà không bị chặn postMessage
       'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
     },
-    // Proxy API requests qua Vite dev server → backend
-    // Giải quyết triệt để: CORS, IPv4/IPv6 mismatch, ERR_CONNECTION_REFUSED khi dùng localhost trực tiếp
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:5000',
         changeOrigin: true,
         timeout: 60000,
         proxyTimeout: 60000,
-        // Tự động xử lý khi backend chưa sẵn sàng
         configure: (proxy) => {
           proxy.on('error', (err, req, res) => {
             console.warn('[Vite Proxy] Backend chưa sẵn sàng hoặc timeout:', err.message);
@@ -63,4 +65,4 @@ export default defineConfig({
       },
     },
   },
-})
+});

@@ -1,9 +1,9 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { LogOut, Menu, ShoppingCart, User, X, Heart, Sparkles } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
-import { useCart } from '../context/CartContext';
-import { useFavorite } from '../context/FavoriteContext';
+import { useAuth } from '../hooks/useAuth';
+import { useCart } from '../hooks/useCart';
+import { useFavorite } from '../hooks/useFavorite';
 
 const navLinks = [
   { name: 'Trang chủ', path: '/' },
@@ -24,9 +24,12 @@ const Header = () => {
   const rafRef = useRef(null);
 
   const handleLogout = useCallback(() => {
+    setIsMobileMenuOpen(false);
     logout();
     navigate('/');
   }, [logout, navigate]);
+
+  const closeMobileMenu = useCallback(() => setIsMobileMenuOpen(false), []);
 
   useEffect(() => {
     const onScroll = () => {
@@ -43,12 +46,6 @@ const Header = () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
   }, []);
-
-  const [prevPath, setPrevPath] = useState(location.pathname);
-  if (prevPath !== location.pathname) {
-    setPrevPath(location.pathname);
-    setIsMobileMenuOpen(false);
-  }
 
   const cartCount = cartItems.length;
   const favCount = favoriteIds.size;
@@ -190,6 +187,7 @@ const Header = () => {
           <Link
             key={link.name}
             to={link.path}
+            onClick={closeMobileMenu}
             className={`text-lg font-semibold hover:text-primary py-1 ${
               location.pathname === link.path ? 'text-primary' : 'text-gray-800'
             }`}
@@ -201,7 +199,7 @@ const Header = () => {
           {!isAdmin && (
             <>
               {user && (
-                <Link to="/favorites" className="flex items-center gap-3 font-semibold text-gray-700 hover:text-red-500">
+                <Link to="/favorites" onClick={closeMobileMenu} className="flex items-center gap-3 font-semibold text-gray-700 hover:text-red-500">
                   <Heart size={20} fill={favCount > 0 ? 'currentColor' : 'none'} className={favCount > 0 ? 'text-red-500' : ''} />
                   <span>Yêu thích</span>
                   {favCount > 0 && (
@@ -209,7 +207,7 @@ const Header = () => {
                   )}
                 </Link>
               )}
-              <Link to="/cart" className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
+              <Link to="/cart" onClick={closeMobileMenu} className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
                 <ShoppingCart size={20} />
                 <span>Giỏ hàng</span>
                 {cartCount > 0 && (
@@ -220,11 +218,11 @@ const Header = () => {
           )}
           {user ? (
             <>
-              <Link to="/ai-history" className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
+              <Link to="/ai-history" onClick={closeMobileMenu} className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
                 <Sparkles size={20} className="text-primary" />
                 <span>Lịch sử AI</span>
               </Link>
-              <Link to={isAdmin ? '/admin' : '/profile'} className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
+              <Link to={isAdmin ? '/admin' : '/profile'} onClick={closeMobileMenu} className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
                 <img
                   src={user.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?q=80&w=200&auto=format&fit=crop'}
                   onError={(e) => {
@@ -245,7 +243,7 @@ const Header = () => {
               </button>
             </>
           ) : (
-            <Link to="/login" className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
+            <Link to="/login" onClick={closeMobileMenu} className="flex items-center gap-3 font-semibold text-gray-700 hover:text-primary">
               <User size={20} />
               <span>Đăng nhập</span>
             </Link>

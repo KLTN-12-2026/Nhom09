@@ -1,21 +1,17 @@
 import { useState } from 'react';
-import { useCart } from '../context/CartContext';
-import { useAuth } from '../context/AuthContext';
+import { useCart } from '../hooks/useCart';
+import { useAuth } from '../hooks/useAuth';
 import axiosClient from '../api/axiosClient';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { CheckCircle, ArrowLeft, MapPin, CreditCard } from 'lucide-react';
 import { toast } from 'react-toastify';
 import VietQrModal from '../components/VietQrModal';
 import { BANK_CONFIG } from '../constants/bankConfig';
-
-const daNangDistricts = [
-  'Quận Hải Châu',
-  'Quận Thanh Khê',
-  'Quận Sơn Trà',
-  'Quận Ngũ Hành Sơn',
-  'Quận Liên Chiểu',
-  'Quận Cẩm Lệ',
-];
+import {
+  DA_NANG_DISTRICTS,
+  getWardsByDistrict,
+  isValidDistrictWard,
+} from '../constants/daNangLocations';
 
 const Checkout = () => {
   const navigate = useNavigate();
@@ -29,6 +25,13 @@ const Checkout = () => {
   const [district, setDistrict] = useState('');
   const [note, setNote] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('COD');
+
+  const availableWards = getWardsByDistrict(district);
+
+  const handleDistrictChange = (nextDistrict) => {
+    setDistrict(nextDistrict);
+    setWard('');
+  };
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [bankOrderForQr, setBankOrderForQr] = useState(null);
@@ -58,24 +61,24 @@ const Checkout = () => {
       return;
     }
 
-    if (!houseAddress.trim()) {
-      toast.error('Vui lòng nhập số nhà / tên đường!');
-      return;
-    }
-
-    if (!ward.trim()) {
-      toast.error('Vui lòng nhập phường/xã!');
-      return;
-    }
-
     if (!district) {
       toast.error('Vui lòng chọn quận!');
       return;
     }
 
+    if (!isValidDistrictWard(district, ward)) {
+      toast.error('Vui lòng chọn phường!');
+      return;
+    }
+
+    if (!houseAddress.trim()) {
+      toast.error('Vui lòng nhập số nhà / tên đường!');
+      return;
+    }
+
     setLoading(true);
     try {
-      const finalAddress = `${houseAddress}, ${ward}, ${district}, Đà Nẵng`;
+      const finalAddress = `${houseAddress.trim()}, ${ward}, ${district}, Đà Nẵng`;
       const orderData = {
         items: cartItems.map(item => ({
           food: item.food,
@@ -272,25 +275,31 @@ const Checkout = () => {
                   <select
                     required
                     value={district}
-                    onChange={(e) => setDistrict(e.target.value)}
+                    onChange={(e) => handleDistrictChange(e.target.value)}
                     className="w-full px-4 py-3 rounded-xl border border-gray-200 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
                   >
                     <option value="">Chọn quận giao hàng</option>
-                    {daNangDistricts.map((item) => (
+                    {DA_NANG_DISTRICTS.map((item) => (
                       <option key={item} value={item}>{item}</option>
                     ))}
                   </select>
                 </div>
                 <div>
                   <label className="block text-gray-700 font-semibold mb-2">Phường <span className="text-red-500">*</span></label>
-                  <input
-                    type="text"
+                  <select
                     required
+                    disabled={!district}
                     value={ward}
                     onChange={(e) => setWard(e.target.value)}
-                    placeholder="VD: Phường Hải Châu 1"
-                    className="w-full px-4 py-3 rounded-xl border border-gray-200 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
-                  />
+                    className="w-full px-4 py-3 rounded-xl border border-gray-200 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:bg-gray-50 disabled:text-gray-400 disabled:cursor-not-allowed"
+                  >
+                    <option value="">
+                      {district ? 'Chọn phường giao hàng' : 'Vui lòng chọn quận trước'}
+                    </option>
+                    {availableWards.map((item) => (
+                      <option key={item} value={item}>{item}</option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -399,6 +408,29 @@ const Checkout = () => {
                     </div>
                   </div>
                 )}
+
+                <label className={`flex items-center gap-4 p-4 border-2 rounded-2xl cursor-pointer transition-all ${paymentMethod === 'BANK' ? 'bg-[#E8F5EE] border-primary shadow-sm' : 'border-gray-100 hover:border-gray-300 hover:bg-gray-50'}`}>
+                  <input
+                    type="radio"
+                    name="payment"
+                    value="BANK"
+                    checked={paymentMethod === 'BANK'}
+                    onChange={(e) => setPaymentMethod(e.target.value)}
+                    className="w-5 h-5 text-primary accent-primary"
+                  />
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 border border-emerald-200">
+                    <span className="font-black text-emerald-700 text-[11px] tracking-tight">VietQR</span>
+                  </div>
+                  <div className="flex flex-col">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-dark">Chuyển khoản ngân hàng (VietQR)</span>
+                      <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-200">
+                        {BANK_CONFIG.bankId}
+                      </span>
+                    </div>
+                    <span className="text-sm text-gray-500">Quét mã QR {BANK_CONFIG.bankName} tự động điền số tiền và mã đơn</span>
+                  </div>
+                </label>
               </div>
             </div>
 
@@ -419,6 +451,8 @@ const Checkout = () => {
                 '💳 Thanh toán với MoMo'
               ) : paymentMethod === 'VNPAY' ? (
                 '🏧 Thanh toán với VNPAY'
+              ) : paymentMethod === 'BANK' ? (
+                '🏦 Tạo đơn & Quét mã VietQR'
               ) : (
                 '✅ Xác nhận Đặt Hàng (COD)'
               )}

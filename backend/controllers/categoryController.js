@@ -1,4 +1,5 @@
 import Category from '../models/Category.js';
+import { invalidateMenuCache } from './aiController.js';
 
 const createSlug = (value) =>
   value
@@ -11,7 +12,7 @@ const createSlug = (value) =>
 
 export const getCategories = async (req, res) => {
   try {
-    const categories = await Category.find({ isActive: true });
+    const categories = await Category.find({ isActive: true }).lean();
     res.json(categories);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -37,6 +38,8 @@ export const createCategory = async (req, res) => {
       icon,
       color,
     });
+
+    invalidateMenuCache();
 
     const io = req.app.get('io');
     if (io) io.emit('categoryAdded', category);
