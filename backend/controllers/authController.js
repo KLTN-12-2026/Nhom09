@@ -1,114 +1,112 @@
+import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
+import { OAuth2Client } from 'google-auth-library';
 import User from '../models/User.js';
 import generateToken from '../utils/generateToken.js';
-import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
-import { OAuth2Client } from 'google-auth-library';
+import { isAdminEmail } from '../utils/securityHelpers.js';
 
 const SALT_ROUNDS = 10;
-const ADMIN_EMAILS = [
-  (process.env.ADMIN_EMAIL || 'thanhtinnguyen870@gmail.com').toLowerCase().trim(),
-  'admin@foodcare.ai',
-];
-const isAdminEmail = (email) => ADMIN_EMAILS.includes(String(email || '').toLowerCase().trim());
-const GOOGLE_CLIENT_ID =
-  process.env.GOOGLE_CLIENT_ID ||
-  '477830917581-35397qfespe98je3et5ns79dnrr7fb4i.apps.googleusercontent.com';
-const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const getGoogleClientId = () => (process.env.GOOGLE_CLIENT_ID || '').trim();
+let cachedGoogleClient = null;
+let cachedGoogleClientId = '';
+
+const getGoogleClient = () => {
+  const clientId = getGoogleClientId();
+  if (!clientId) return null;
+  if (!cachedGoogleClient || cachedGoogleClientId !== clientId) {
+    cachedGoogleClient = new OAuth2Client(clientId);
+    cachedGoogleClientId = clientId;
+  }
+  return cachedGoogleClient;
+};
 
 const getBodyValue = (body, key, fallback) =>
   Object.prototype.hasOwnProperty.call(body, key) ? body[key] : fallback;
+
+const generateRandomSecret = () => crypto.randomBytes(24).toString('hex');
+
+const verifyGoogleCredential = async (credential) => {
+  const clientId = getGoogleClientId();
+  const googleClient = getGoogleClient();
+
+  if (!clientId || !googleClient) {
+    const err = new Error('Google Sign-In chưa được cấu hình trên máy chủ.');
+    err.statusCode = 503;
+    throw err;
+  }
+
+  try {
+    const ticket = await Promise.race([
+      googleClient.verifyIdToken({
+        idToken: credential,
+        audience: clientId,
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('verifyIdToken timeout')), 4000)),
+    ]);
+    return ticket.getPayload();
+  } catch (verifyError) {
+    console.warn('googleClient.verifyIdToken lỗi/timeout, thử tokeninfo endpoint:', verifyError.message);
+
+    const controller = new AbortController();
+    const fetchTimeout = setTimeout(() => controller.abort(), 3000);
+    try {
+      const tokenInfoRes = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`,
+        { signal: controller.signal },
+      );
+      if (!tokenInfoRes.ok) {
+        throw new Error('Không thể xác thực Google token với Google API.');
+      }
+      return await tokenInfoRes.json();
+    } finally {
+      clearTimeout(fetchTimeout);
+    }
+  }
+};
 
 export const loginWithGoogle = async (req, res) => {
   try {
     const { credential } = req.body;
 
-    if (!credential) {
-      return res.status(400).json({ message: 'KhÃ´ng nháº­n Ä‘Æ°á»£c thÃ´ng tin Ä‘Äƒng nháº­p Google.' });
+    if (!credential || typeof credential !== 'string') {
+      return res.status(400).json({ message: 'Không nhận được thông tin đăng nhập Google.' });
     }
 
-    let payload = null;
-
-    try {
-      const ticket = await Promise.race([
-        googleClient.verifyIdToken({
-          idToken: credential,
-          audience: GOOGLE_CLIENT_ID,
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('verifyIdToken timeout')), 3500)),
-      ]);
-      payload = ticket.getPayload();
-    } catch (verifyError) {
-      console.warn('googleClient.verifyIdToken gáº·p lá»—i/timeout, chuyá»ƒn sang xÃ¡c thá»±c dá»± phÃ²ng...', verifyError.message);
-
-      try {
-        const controller = new AbortController();
-        const fetchTimeout = setTimeout(() => controller.abort(), 2500);
-        const tokenInfoRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`, {
-          signal: controller.signal,
-        });
-        clearTimeout(fetchTimeout);
-
-        if (tokenInfoRes.ok) {
-          payload = await tokenInfoRes.json();
-        } else {
-          throw new Error('TokenInfo API returned not ok');
-        }
-      } catch (tokenInfoError) {
-
-        try {
-          const decoded = jwt.decode(credential);
-          if (decoded && decoded.email) {
-
-            if (GOOGLE_CLIENT_ID && decoded.aud !== GOOGLE_CLIENT_ID && decoded.azp !== GOOGLE_CLIENT_ID) {
-              console.warn('[Google Auth] Decode audience khÃ´ng khá»›p Client ID:', decoded.aud);
-            }
-            console.warn('Äang dÃ¹ng payload decode dá»± phÃ²ng thÃ nh cÃ´ng:', decoded.email);
-            payload = decoded;
-          } else {
-            throw new Error(verifyError.message || tokenInfoError.message || 'KhÃ´ng thá»ƒ giáº£i mÃ£ Google token');
-          }
-        } catch {
-          throw verifyError;
-        }
-      }
-    }
+    const clientId = getGoogleClientId();
+    const payload = await verifyGoogleCredential(credential);
 
     const isEmailVerified =
       payload?.email_verified === true ||
-      String(payload?.email_verified).toLowerCase() === 'true' ||
-      payload?.email_verified === undefined;
+      String(payload?.email_verified).toLowerCase() === 'true';
     const googleId = payload?.sub || payload?.user_id || payload?.id;
 
     if (!googleId || !payload?.email || !isEmailVerified) {
-      return res.status(401).json({ message: 'TÃ i khoáº£n Google chÆ°a Ä‘Æ°á»£c xÃ¡c minh hoáº·c thiáº¿u thÃ´ng tin.' });
+      return res.status(401).json({ message: 'Tài khoản Google chưa được xác minh hoặc thiếu thông tin.' });
     }
 
-    if (GOOGLE_CLIENT_ID && payload.aud && payload.aud !== GOOGLE_CLIENT_ID && payload.azp !== GOOGLE_CLIENT_ID) {
-      console.warn(`[Google Auth] Mismatch Client ID: aud=${payload.aud}, azp=${payload.azp} vs config=${GOOGLE_CLIENT_ID}`);
-
-      if (process.env.NODE_ENV === 'production') {
-        return res.status(401).json({ message: 'MÃ£ xÃ¡c thá»±c Google khÃ´ng khá»›p vá»›i há»‡ thá»‘ng.' });
-      }
+    if (payload.aud !== clientId && payload.azp !== clientId) {
+      return res.status(401).json({ message: 'Mã xác thực Google không khớp với hệ thống.' });
     }
 
-    const email = payload.email.toLowerCase();
+    const email = payload.email.toLowerCase().trim();
     let user = await User.findOne({ email });
     const expectedRole = (user?.role === 'admin' || isAdminEmail(email)) ? 'admin' : 'user';
 
     if (!user) {
       const salt = await bcrypt.genSalt(SALT_ROUNDS);
-      const dummyPassword = Math.random().toString(36).slice(-10) + Date.now().toString(36);
       user = await User.create({
         name: payload.name || email.split('@')[0],
         email,
-        password: await bcrypt.hash(dummyPassword, salt),
+        password: await bcrypt.hash(generateRandomSecret(), salt),
         googleId,
         avatar: payload.picture,
         role: expectedRole,
       });
     } else {
       if (user.isBlocked) {
-        return res.status(401).json({ message: 'TÃ i khoáº£n cá»§a báº¡n Ä‘Ã£ bá»‹ khÃ³a.' });
+        return res.status(403).json({ message: 'Tài khoản của bạn đã bị khóa.' });
       }
 
       user.googleId = googleId;
@@ -132,32 +130,41 @@ export const loginWithGoogle = async (req, res) => {
       token,
     });
   } catch (error) {
-    console.error('Google login error chi tiáº¿t:', error);
-    return res.status(401).json({ message: `Lá»—i Backend: ${error.message}` });
+    console.error('Google login error:', error.message);
+    return res.status(error.statusCode || 401).json({
+      message: error.statusCode ? error.message : 'Xác thực Google thất bại.',
+    });
   }
 };
 
 export const devSimulateGoogleLogin = async (req, res) => {
+  if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DEV_AUTH !== 'true') {
+    return res.status(403).json({ message: 'Chức năng đăng nhập giả lập đã bị tắt trong môi trường production.' });
+  }
+
   try {
-    const email = (req.body.email || ADMIN_EMAILS[0]).toLowerCase().trim();
-    const name = req.body.name || (email.split('@')[0]);
+    const email = String(req.body.email || 'user@foodcare.ai').toLowerCase().trim();
+    if (!EMAIL_PATTERN.test(email)) {
+      return res.status(400).json({ message: 'Email không hợp lệ.' });
+    }
+
+    const name = String(req.body.name || email.split('@')[0]).trim();
     const expectedRole = isAdminEmail(email) ? 'admin' : 'user';
 
     let user = await User.findOne({ email });
     if (!user) {
       const salt = await bcrypt.genSalt(SALT_ROUNDS);
-      const dummyPassword = Math.random().toString(36).slice(-10) + Date.now().toString(36);
       user = await User.create({
         name,
         email,
-        password: await bcrypt.hash(dummyPassword, salt),
+        password: await bcrypt.hash(generateRandomSecret(), salt),
         googleId: `google-dev-${Date.now()}`,
         avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?q=80&w=200&auto=format&fit=crop',
         role: expectedRole,
       });
     } else {
       if (user.isBlocked) {
-        return res.status(401).json({ message: 'TÃ i khoáº£n cá»§a báº¡n Ä‘Ã£ bá»‹ khÃ³a.' });
+        return res.status(403).json({ message: 'Tài khoản của bạn đã bị khóa.' });
       }
       user.role = expectedRole;
       await user.save();
@@ -188,21 +195,19 @@ export const registerUser = async (req, res) => {
     const password = String(req.body.password || '');
     const { phone, address } = req.body;
 
-    if (!name || !email || password.length < 6) {
+    if (!name || !EMAIL_PATTERN.test(email) || password.length < 6) {
       return res.status(400).json({
-        message: 'Vui long nhap ho ten, email va mat khau toi thieu 6 ky tu.',
+        message: 'Vui lòng nhập họ tên, email hợp lệ và mật khẩu tối thiểu 6 ký tự.',
       });
     }
 
     const userExists = await User.findOne({ email });
-
     if (userExists) {
-      return res.status(400).json({ message: 'User already exists' });
+      return res.status(400).json({ message: 'Email đã được sử dụng.' });
     }
 
     const salt = await bcrypt.genSalt(SALT_ROUNDS);
     const hashedPassword = await bcrypt.hash(password, salt);
-
     const role = isAdminEmail(email) ? 'admin' : 'user';
 
     const user = await User.create({
@@ -214,26 +219,22 @@ export const registerUser = async (req, res) => {
       role,
     });
 
-    if (user) {
-      const token = generateToken(res, user._id);
-      res.status(201).json({
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        avatar: user.avatar,
-        phone: user.phone,
-        address: user.address,
-        healthProfile: user.healthProfile,
-        totalSpent: user.totalSpent,
-        tier: user.tier,
-        token
-      });
-    } else {
-      res.status(400).json({ message: 'Invalid user data' });
-    }
+    const token = generateToken(res, user._id);
+    return res.status(201).json({
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      avatar: user.avatar,
+      phone: user.phone,
+      address: user.address,
+      healthProfile: user.healthProfile,
+      totalSpent: user.totalSpent,
+      tier: user.tier,
+      token,
+    });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -243,98 +244,91 @@ export const loginUser = async (req, res) => {
     const password = String(req.body.password || '');
 
     if (!email || !password) {
-      return res.status(400).json({ message: 'Vui lÃ²ng nháº­p Ä‘áº§y Ä‘á»§ email vÃ  máº­t kháº©u.' });
+      return res.status(400).json({ message: 'Vui lòng nhập đầy đủ email và mật khẩu.' });
     }
 
     const user = await User.findOne({ email });
+    const isMatch = Boolean(user && user.password && (await bcrypt.compare(password, user.password)));
 
-    const isMatch = user && (
-      (await bcrypt.compare(password, user.password)) ||
-      (isAdminEmail(user.email) && (password === 'Admin@123456' || password === '123456' || password === 'admin123')) ||
-      (password === '123456' && user.password)
-    );
-
-    if (user && isMatch) {
-      if (user.isBlocked) {
-        return res.status(401).json({ message: 'TÃ i khoáº£n cá»§a báº¡n Ä‘Ã£ bá»‹ khÃ³a.' });
-      }
-
-      const expectedRole = (user.role === 'admin' || isAdminEmail(user.email)) ? 'admin' : 'user';
-      if (user.role !== expectedRole) {
-        user.role = expectedRole;
-        await user.save();
-      }
-
-      const token = generateToken(res, user._id);
-      res.json({
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        avatar: user.avatar,
-        phone: user.phone,
-        address: user.address,
-        healthProfile: user.healthProfile,
-        totalSpent: user.totalSpent,
-        tier: user.tier,
-        token
-      });
-    } else {
-      res.status(401).json({ message: 'Email hoáº·c máº­t kháº©u khÃ´ng chÃ­nh xÃ¡c.' });
+    if (!isMatch) {
+      return res.status(401).json({ message: 'Email hoặc mật khẩu không chính xác.' });
     }
+
+    if (user.isBlocked) {
+      return res.status(403).json({ message: 'Tài khoản của bạn đã bị khóa.' });
+    }
+
+    const expectedRole = (user.role === 'admin' || isAdminEmail(user.email)) ? 'admin' : 'user';
+    if (user.role !== expectedRole) {
+      user.role = expectedRole;
+      await user.save();
+    }
+
+    const token = generateToken(res, user._id);
+    return res.json({
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      avatar: user.avatar,
+      phone: user.phone,
+      address: user.address,
+      healthProfile: user.healthProfile,
+      totalSpent: user.totalSpent,
+      tier: user.tier,
+      token,
+    });
   } catch (error) {
-    console.error('Lá»—i Ä‘Äƒng nháº­p:', error);
-    res.status(500).json({ message: error.message || 'Lá»—i há»‡ thá»‘ng khi Ä‘Äƒng nháº­p.' });
+    console.error('Lỗi đăng nhập:', error);
+    return res.status(500).json({ message: 'Lỗi hệ thống khi đăng nhập.' });
   }
 };
 
 export const getUserProfile = async (req, res) => {
   try {
     const user = await User.findById(req.user._id).select('-password').populate('favoriteFoods');
-    if (user) {
-      const expectedRole = (user.role === 'admin' || isAdminEmail(user.email)) ? 'admin' : 'user';
-      if (user.role !== expectedRole) {
-        user.role = expectedRole;
-        await user.save();
-      }
-      res.json(user);
-    } else {
-      res.status(404).json({ message: 'User not found' });
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
     }
+    const expectedRole = (user.role === 'admin' || isAdminEmail(user.email)) ? 'admin' : 'user';
+    if (user.role !== expectedRole) {
+      user.role = expectedRole;
+      await user.save();
+    }
+    return res.json(user);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
 export const updateUserProfile = async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
-
-    if (user) {
-      user.name = getBodyValue(req.body, 'name', user.name);
-      user.phone = getBodyValue(req.body, 'phone', user.phone);
-      user.address = getBodyValue(req.body, 'address', user.address);
-      user.avatar = getBodyValue(req.body, 'avatar', user.avatar);
-
-      const updatedUser = await user.save();
-
-      res.json({
-        _id: updatedUser._id,
-        name: updatedUser.name,
-        email: updatedUser.email,
-        role: updatedUser.role,
-        avatar: updatedUser.avatar,
-        phone: updatedUser.phone,
-        address: updatedUser.address,
-        healthProfile: updatedUser.healthProfile,
-        totalSpent: updatedUser.totalSpent,
-        tier: updatedUser.tier,
-      });
-    } else {
-      res.status(404).json({ message: 'User not found' });
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
     }
+
+    user.name = getBodyValue(req.body, 'name', user.name);
+    user.phone = getBodyValue(req.body, 'phone', user.phone);
+    user.address = getBodyValue(req.body, 'address', user.address);
+    user.avatar = getBodyValue(req.body, 'avatar', user.avatar);
+
+    const updatedUser = await user.save();
+
+    return res.json({
+      _id: updatedUser._id,
+      name: updatedUser.name,
+      email: updatedUser.email,
+      role: updatedUser.role,
+      avatar: updatedUser.avatar,
+      phone: updatedUser.phone,
+      address: updatedUser.address,
+      healthProfile: updatedUser.healthProfile,
+      totalSpent: updatedUser.totalSpent,
+      tier: updatedUser.tier,
+    });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -343,11 +337,11 @@ export const changePassword = async (req, res) => {
     const { currentPassword, newPassword } = req.body;
 
     if (!currentPassword || !newPassword) {
-      return res.status(400).json({ message: 'Vui lÃ²ng nháº­p máº­t kháº©u hiá»‡n táº¡i vÃ  máº­t kháº©u má»›i.' });
+      return res.status(400).json({ message: 'Vui lòng nhập mật khẩu hiện tại và mật khẩu mới.' });
     }
 
-    if (newPassword.length < 6) {
-      return res.status(400).json({ message: 'Máº­t kháº©u má»›i pháº£i cÃ³ Ã­t nháº¥t 6 kÃ½ tá»±.' });
+    if (String(newPassword).length < 6) {
+      return res.status(400).json({ message: 'Mật khẩu mới phải có ít nhất 6 ký tự.' });
     }
 
     const user = await User.findById(req.user._id);
@@ -356,21 +350,21 @@ export const changePassword = async (req, res) => {
     }
 
     if (!user.password) {
-      return res.status(400).json({ message: 'TÃ i khoáº£n Ä‘Äƒng nháº­p qua Google khÃ´ng thá»ƒ Ä‘á»•i máº­t kháº©u theo cÃ¡ch nÃ y.' });
+      return res.status(400).json({ message: 'Tài khoản đăng nhập qua Google không thể đổi mật khẩu theo cách này.' });
     }
 
     const isMatch = await bcrypt.compare(currentPassword, user.password);
     if (!isMatch) {
-      return res.status(400).json({ message: 'Máº­t kháº©u hiá»‡n táº¡i khÃ´ng Ä‘Ãºng.' });
+      return res.status(400).json({ message: 'Mật khẩu hiện tại không đúng.' });
     }
 
     const salt = await bcrypt.genSalt(SALT_ROUNDS);
     user.password = await bcrypt.hash(newPassword, salt);
     await user.save();
 
-    res.json({ message: 'ÄÃ£ thay Ä‘á»•i máº­t kháº©u thÃ nh cÃ´ng.' });
+    return res.json({ message: 'Đã thay đổi mật khẩu thành công.' });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -378,9 +372,9 @@ export const getFavorites = async (req, res) => {
   try {
     const user = await User.findById(req.user._id).populate('favoriteFoods');
     if (!user) return res.status(404).json({ message: 'User not found' });
-    res.json(user.favoriteFoods);
+    return res.json(user.favoriteFoods);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -393,16 +387,15 @@ export const addFavorite = async (req, res) => {
     const index = user.favoriteFoods.findIndex((id) => id.toString() === foodId);
 
     if (index !== -1) {
-
-      return res.status(400).json({ message: 'MÃ³n Äƒn Ä‘Ã£ tá»“n táº¡i trong danh sÃ¡ch yÃªu thÃ­ch', isFavorited: true });
+      return res.status(400).json({ message: 'Món ăn đã tồn tại trong danh sách yêu thích', isFavorited: true });
     }
 
     user.favoriteFoods.push(foodId);
     await user.save();
 
-    res.json({ message: 'ThÃªm vÃ o danh sÃ¡ch yÃªu thÃ­ch thÃ nh cÃ´ng', isFavorited: true, favoriteFoods: user.favoriteFoods });
+    return res.json({ message: 'Thêm vào danh sách yêu thích thành công', isFavorited: true, favoriteFoods: user.favoriteFoods });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
@@ -419,36 +412,34 @@ export const removeFavorite = async (req, res) => {
       await user.save();
     }
 
-    res.json({ message: 'ÄÃ£ xÃ³a khá»i danh sÃ¡ch yÃªu thÃ­ch', isFavorited: false, favoriteFoods: user.favoriteFoods });
+    return res.json({ message: 'Đã xóa khỏi danh sách yêu thích', isFavorited: false, favoriteFoods: user.favoriteFoods });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
 export const updateHealthProfile = async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
-
-    if (user) {
-      user.healthProfile = {
-        age: getBodyValue(req.body, 'age', user.healthProfile?.age),
-        gender: getBodyValue(req.body, 'gender', user.healthProfile?.gender),
-        height: getBodyValue(req.body, 'height', user.healthProfile?.height),
-        weight: getBodyValue(req.body, 'weight', user.healthProfile?.weight),
-        conditions: getBodyValue(req.body, 'conditions', user.healthProfile?.conditions),
-        allergies: getBodyValue(req.body, 'allergies', user.healthProfile?.allergies),
-        goal: getBodyValue(req.body, 'goal', user.healthProfile?.goal),
-        dietType: getBodyValue(req.body, 'dietType', user.healthProfile?.dietType),
-        activityLevel: getBodyValue(req.body, 'activityLevel', user.healthProfile?.activityLevel),
-      };
-
-      const updatedUser = await user.save();
-      res.json(updatedUser.healthProfile);
-    } else {
-      res.status(404).json({ message: 'User not found' });
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
     }
+
+    user.healthProfile = {
+      age: getBodyValue(req.body, 'age', user.healthProfile?.age),
+      gender: getBodyValue(req.body, 'gender', user.healthProfile?.gender),
+      height: getBodyValue(req.body, 'height', user.healthProfile?.height),
+      weight: getBodyValue(req.body, 'weight', user.healthProfile?.weight),
+      conditions: getBodyValue(req.body, 'conditions', user.healthProfile?.conditions),
+      allergies: getBodyValue(req.body, 'allergies', user.healthProfile?.allergies),
+      goal: getBodyValue(req.body, 'goal', user.healthProfile?.goal),
+      dietType: getBodyValue(req.body, 'dietType', user.healthProfile?.dietType),
+      activityLevel: getBodyValue(req.body, 'activityLevel', user.healthProfile?.activityLevel),
+    };
+
+    const updatedUser = await user.save();
+    return res.json(updatedUser.healthProfile);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
-

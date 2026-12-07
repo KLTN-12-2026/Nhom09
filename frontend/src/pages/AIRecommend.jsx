@@ -1,52 +1,98 @@
 import { useState, useEffect, useRef } from 'react';
 import { Send, Bot, Sparkles } from 'lucide-react';
 import axiosClient from '../api/axiosClient';
-import { useAuth } from '../context/AuthContext';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useAuth } from '../hooks/useAuth';
+import { Link, useSearchParams } from 'react-router-dom';
+import FormattedAIResponse from '../components/FormattedAIResponse';
+
+const QUICK_CHIPS = [
+  'Tôi bị tiểu đường, nên ăn gì?',
+  'Tôi đang giảm cân',
+  'Tôi tập gym',
+  'Tôi bị cao huyết áp',
+  'Tôi muốn ăn chay',
+  'Tôi muốn bữa tối nhẹ',
+];
+
+const FALLBACK_FOOD_IMAGE =
+  'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?q=80&w=800&auto=format&fit=crop';
 
 const AIRecommend = () => {
   const { user } = useAuth();
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [message, setMessage] = useState(searchParams.get('ask') || '');
   const [chatHistory, setChatHistory] = useState([]);
   const [loading, setLoading] = useState(false);
   const chatContainerRef = useRef(null);
-
-  const quickChips = [
-    "Tôi bị tiểu đường, nên ăn gì?",
-    "Tôi đang giảm cân",
-    "Tôi tập gym",
-    "Tôi bị cao huyết áp",
-    "Tôi muốn ăn chay",
-    "Tôi muốn bữa tối nhẹ"
-  ];
+  const pendingSeqRef = useRef(0);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) return undefined;
+    const controller = new AbortController();
+
     const fetchHistory = async () => {
       try {
-        const { data } = await axiosClient.get('/ai/history');
-        setChatHistory(data.reverse());
+        const { data } = await axiosClient.get('/ai/history', { signal: controller.signal });
+        setChatHistory([...data].reverse());
       } catch (error) {
-        console.error(error);
+        if (error.name !== 'CanceledError' && error.code !== 'ERR_CANCELED') {
+          console.error(error);
+        }
       }
     };
     fetchHistory();
+
+    return () => controller.abort();
   }, [user]);
 
-  const scrollToBottom = () => {
+  useEffect(() => {
     if (chatContainerRef.current) {
       chatContainerRef.current.scrollTo({
         top: chatContainerRef.current.scrollHeight,
-        behavior: 'smooth'
+        behavior: 'smooth',
       });
     }
-  };
-
-  useEffect(() => {
-    scrollToBottom();
   }, [chatHistory, loading]);
+
+  const handleSendMessage = async (msgText) => {
+    const trimmed = String(msgText || '').trim();
+    if (!trimmed || loading) return;
+
+    pendingSeqRef.current += 1;
+    const tempId = `pending-${pendingSeqRef.current}`;
+    const newMsg = {
+      _id: tempId,
+      message: trimmed,
+      response: '',
+      isTemporary: true,
+    };
+
+    setChatHistory((prev) => [...prev, newMsg]);
+    setMessage('');
+    setLoading(true);
+
+    try {
+      const { data } = await axiosClient.post('/ai/recommend', { message: trimmed });
+      setChatHistory((prev) => prev.map((c) => (c._id === tempId ? data : c)));
+    } catch (error) {
+      console.error(error);
+      let errorMessage = 'Xin lỗi, máy chủ AI đang bận hoặc phản hồi chậm. Vui lòng thử lại sau giây lát.';
+      if (error.response?.status === 401) {
+        errorMessage = 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại để tiếp tục tư vấn.';
+      } else if (error.response?.data?.message) {
+        errorMessage = error.response.data.message;
+      } else if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
+        errorMessage = 'Yêu cầu vượt quá thời gian chờ (timeout). Vui lòng thử lại với câu hỏi ngắn hơn.';
+      } else if (!error.response) {
+        errorMessage = 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra lại kết nối mạng.';
+      }
+      setChatHistory((prev) =>
+        prev.map((c) => (c._id === tempId ? { ...c, response: errorMessage, isTemporary: false } : c)),
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
 
   if (!user) {
     return (
@@ -95,53 +141,11 @@ const AIRecommend = () => {
     );
   }
 
-  const handleSendMessage = async (msgText) => {
-    if (!msgText.trim() || loading) return;
-
-    if (!user) {
-      alert("Vui lòng đăng nhập để sử dụng tính năng tư vấn!");
-      navigate('/login');
-      return;
-    }
-
-    const newMsg = {
-      _id: `pending-${chatHistory.length}`,
-      message: msgText,
-      response: '',
-      isTemporary: true
-    };
-
-    setChatHistory(prev => [...prev, newMsg]);
-    setMessage('');
-    setLoading(true);
-
-    try {
-      const { data } = await axiosClient.post('/ai/recommend', { message: msgText });
-      setChatHistory(prev => prev.map(c => c._id === newMsg._id ? data : c));
-    } catch (error) {
-      console.error(error);
-      let errorMessage = 'Xin lỗi, máy chủ AI đang bận hoặc phản hồi chậm. Vui lòng thử lại sau giây lát.';
-      if (error.response?.status === 401) {
-        errorMessage = 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại để tiếp tục tư vấn.';
-      } else if (error.response?.data?.message) {
-        errorMessage = error.response.data.message;
-      } else if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
-        errorMessage = 'Yêu cầu vượt quá thời gian chờ (timeout). Vui lòng thử lại với câu hỏi ngắn hơn.';
-      } else if (!error.response) {
-        errorMessage = 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra lại kết nối mạng.';
-      }
-      setChatHistory(prev => prev.map(c => c._id === newMsg._id ? { ...c, response: errorMessage } : c));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   return (
     <div className="container mx-auto px-4 md:px-12 py-10 h-[calc(100vh-80px)] flex flex-col relative">
-
       <div className="absolute inset-0 z-[-1] overflow-hidden">
-        <div className="blob bg-primary/10 w-96 h-96 rounded-full top-10 left-10"></div>
-        <div className="blob bg-blue-300/20 w-80 h-80 rounded-full bottom-10 right-20"></div>
+        <div className="blob bg-primary/10 w-96 h-96 rounded-full top-10 left-10" />
+        <div className="blob bg-blue-300/20 w-80 h-80 rounded-full bottom-10 right-20" />
       </div>
 
       <div className="text-center mb-6">
@@ -152,7 +156,6 @@ const AIRecommend = () => {
       </div>
 
       <div className="flex-1 glassmorphism rounded-3xl shadow-3d overflow-hidden flex flex-col max-w-4xl mx-auto w-full">
-
         <div ref={chatContainerRef} className="flex-1 overflow-y-auto p-6 space-y-6">
           {chatHistory.length === 0 && !loading && (
             <div className="h-full flex flex-col items-center justify-center text-gray-500 opacity-70">
@@ -163,7 +166,6 @@ const AIRecommend = () => {
 
           {chatHistory.map((chat) => (
             <div key={chat._id} className="space-y-4">
-
               <div className="flex justify-end">
                 <div className="bg-gray-100 p-4 rounded-2xl rounded-tr-sm max-w-[80%] shadow-sm">
                   {chat.message}
@@ -177,14 +179,12 @@ const AIRecommend = () => {
                 <div className="bg-white text-gray-800 border border-[#E8EEE9] p-4 rounded-2xl rounded-tl-sm max-w-[85%] shadow-sm">
                   {chat.isTemporary && !chat.response ? (
                     <div className="flex space-x-2 items-center h-6">
-                      <div className="w-2 h-2 bg-primary rounded-full animate-bounce"></div>
-                      <div className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
-                      <div className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '0.4s' }}></div>
+                      <div className="w-2 h-2 bg-primary rounded-full animate-bounce" />
+                      <div className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '0.2s' }} />
+                      <div className="w-2 h-2 bg-primary rounded-full animate-bounce" style={{ animationDelay: '0.4s' }} />
                     </div>
                   ) : (
-                    <div className="whitespace-pre-wrap leading-relaxed markdown-body">
-                      {chat.response}
-                    </div>
+                    <FormattedAIResponse text={chat.response} />
                   )}
 
                   {chat.recommendedFoods && chat.recommendedFoods.length > 0 && (
@@ -192,11 +192,23 @@ const AIRecommend = () => {
                       <p className="font-bold mb-3 text-primary">Món ăn đề xuất từ FoodCare:</p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         {chat.recommendedFoods.map((food) => (
-                          <Link to={`/food/${food._id}`} key={food._id} className="bg-white rounded-xl shadow p-3 flex gap-3 hover:-translate-y-1 transition-transform border border-gray-100">
-                            <img src={food.images[0]} onError={(e) => { e.target.onerror = null; e.target.src="https://images.unsplash.com/photo-1546069901-ba9599a7e63c?q=80&w=800&auto=format&fit=crop"; }} alt={food.name} className="w-16 h-16 object-cover rounded-lg" />
+                          <Link
+                            to={`/food/${food._id}`}
+                            key={food._id}
+                            className="bg-white rounded-xl shadow p-3 flex gap-3 hover:-translate-y-1 transition-transform border border-gray-100"
+                          >
+                            <img
+                              src={food.images?.[0] || FALLBACK_FOOD_IMAGE}
+                              onError={(e) => {
+                                e.currentTarget.onerror = null;
+                                e.currentTarget.src = FALLBACK_FOOD_IMAGE;
+                              }}
+                              alt={food.name}
+                              className="w-16 h-16 object-cover rounded-lg"
+                            />
                             <div>
                               <h5 className="font-bold text-sm line-clamp-1">{food.name}</h5>
-                              <p className="text-primary text-sm font-semibold">{food.price.toLocaleString()}đ</p>
+                              <p className="text-primary text-sm font-semibold">{Number(food.price || 0).toLocaleString()}đ</p>
                             </div>
                           </Link>
                         ))}
@@ -210,11 +222,13 @@ const AIRecommend = () => {
         </div>
 
         <div className="px-6 py-3 flex gap-2 overflow-x-auto no-scrollbar border-t border-gray-100">
-          {quickChips.map((chip, idx) => (
+          {QUICK_CHIPS.map((chip, idx) => (
             <button
               key={idx}
+              type="button"
               onClick={() => handleSendMessage(chip)}
-              className="whitespace-nowrap px-4 py-2 bg-white rounded-full text-sm shadow-sm border border-gray-200 text-gray-700 hover:bg-primary hover:text-white hover:border-primary transition-colors"
+              disabled={loading}
+              className="whitespace-nowrap px-4 py-2 bg-white rounded-full text-sm shadow-sm border border-gray-200 text-gray-700 hover:bg-primary hover:text-white hover:border-primary transition-colors disabled:opacity-50"
             >
               {chip}
             </button>
@@ -223,7 +237,10 @@ const AIRecommend = () => {
 
         <div className="p-4 bg-white/50 border-t border-gray-200">
           <form
-            onSubmit={(e) => { e.preventDefault(); handleSendMessage(message); }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSendMessage(message);
+            }}
             className="flex items-center gap-3 bg-white p-2 rounded-full shadow-inner border border-gray-100"
           >
             <input
@@ -249,4 +266,3 @@ const AIRecommend = () => {
 };
 
 export default AIRecommend;
-

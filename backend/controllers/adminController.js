@@ -1,7 +1,11 @@
+import mongoose from 'mongoose';
 import Order from '../models/Order.js';
 import User from '../models/User.js';
 import Food from '../models/Food.js';
 import Notification from '../models/Notification.js';
+import { getAdminEmails, isAdminEmail } from '../utils/securityHelpers.js';
+import { syncUserLoyaltyStats } from '../utils/loyaltyHelpers.js';
+import { emitAdminNotification, emitOrderUpdated } from '../utils/socketEmitter.js';
 
 export const ORDER_STATUSES = [
   'pending',
@@ -14,108 +18,110 @@ export const ORDER_STATUSES = [
 
 export const getDashboardStats = async (req, res) => {
   try {
-    const totalOrders = await Order.countDocuments();
-    const totalUsers = await User.countDocuments();
-    const totalFoods = await Food.countDocuments();
+    const [totalOrders, totalUsers, totalFoods, revenueAgg, recentOrders] = await Promise.all([
+      Order.countDocuments(),
+      User.countDocuments(),
+      Food.countDocuments(),
+      Order.aggregate([
+        {
+          $match: {
+            paymentStatus: 'paid',
+            orderStatus: { $ne: 'cancelled' },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            totalRevenue: { $sum: '$totalAmount' },
+          },
+        },
+      ]),
+      Order.find()
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .populate('user', 'name email')
+        .lean(),
+    ]);
 
-    const orders = await Order.find({
-      paymentStatus: 'paid',
-      orderStatus: { $ne: 'cancelled' },
-    });
-    const totalRevenue = orders.reduce((acc, item) => acc + item.totalAmount, 0);
+    const totalRevenue = revenueAgg[0]?.totalRevenue || 0;
 
-    const recentOrders = await Order.find()
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .populate('user', 'name email');
-
-    res.json({
+    return res.json({
       totalOrders,
       totalUsers,
       totalFoods,
       totalRevenue,
-      recentOrders
+      recentOrders,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
 export const getAdminOrders = async (req, res) => {
   try {
-    const orders = await Order.find().populate('user', 'id name').sort({ createdAt: -1 });
-    res.json(orders);
+    const query = Order.find().populate('user', 'id name').sort({ createdAt: -1 }).lean();
+    if (req.query.limit) {
+      const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+      const page = Math.max(Number(req.query.page) || 1, 1);
+      const [total, orders] = await Promise.all([
+        Order.countDocuments(),
+        query.limit(limit).skip(limit * (page - 1)),
+      ]);
+      res.set('X-Total-Count', String(total));
+      return res.json(orders);
+    }
+    const orders = await query;
+    return res.json(orders);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
 export const updateOrderStatus = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
     if (!ORDER_STATUSES.includes(req.body.status)) {
       return res.status(400).json({ message: 'Trang thai don hang khong hop le.' });
     }
 
     const order = await Order.findById(req.params.id);
-
-    if (order) {
-      if (order.orderStatus === 'cancelled') {
-        return res.status(400).json({ message: 'Đơn hàng đã hủy và không thể chỉnh sửa.' });
-      }
-
-      const oldStatus = order.orderStatus;
-      order.orderStatus = req.body.status;
-
-      if (req.body.status === 'completed' && oldStatus !== 'completed') {
-        const wasAlreadyPaid = order.paymentStatus === 'paid';
-        order.paymentStatus = 'paid';
-
-        if (!wasAlreadyPaid) {
-          const user = await User.findById(order.user);
-          if (user) {
-            user.totalSpent = (user.totalSpent || 0) + order.totalAmount;
-            if (user.totalSpent >= 20000000) {
-              user.tier = 'Kim Cương';
-            } else if (user.totalSpent >= 5000000) {
-              user.tier = 'Vàng';
-            } else {
-              user.tier = 'Thành viên';
-            }
-            await user.save();
-          }
-        }
-      } else if (oldStatus === 'completed' && req.body.status && req.body.status !== 'completed') {
-
-        const user = await User.findById(order.user);
-        if (user) {
-          user.totalSpent = Math.max(0, (user.totalSpent || 0) - order.totalAmount);
-          if (user.totalSpent >= 20000000) {
-            user.tier = 'Kim Cương';
-          } else if (user.totalSpent >= 5000000) {
-            user.tier = 'Vàng';
-          } else {
-            user.tier = 'Thành viên';
-          }
-          await user.save();
-        }
-      }
-
-      const updatedOrder = await order.save();
-
-      const io = req.app.get('io');
-      if (io) io.emit('orderUpdated', updatedOrder);
-
-      res.json(updatedOrder);
-    } else {
-      res.status(404).json({ message: 'Order not found' });
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
     }
+
+    if (order.orderStatus === 'cancelled') {
+      return res.status(400).json({ message: 'Đơn hàng đã hủy và không thể chỉnh sửa.' });
+    }
+
+    const oldStatus = order.orderStatus;
+    order.orderStatus = req.body.status;
+
+    if (req.body.status === 'completed' && oldStatus !== 'completed') {
+      order.paymentStatus = 'paid';
+    }
+
+    const updatedOrder = await order.save();
+
+    if (oldStatus !== updatedOrder.orderStatus && (oldStatus === 'completed' || updatedOrder.orderStatus === 'completed')) {
+      await syncUserLoyaltyStats(order.user);
+    }
+
+    const io = req.app.get('io');
+    emitOrderUpdated(io, updatedOrder);
+
+    return res.json(updatedOrder);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
 export const updateOrderPaymentStatus = async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Đơn hàng không tồn tại.' });
+    }
     const { paymentStatus } = req.body;
     if (!['unpaid', 'paid'].includes(paymentStatus)) {
       return res.status(400).json({ message: 'Trạng thái thanh toán không hợp lệ.' });
@@ -130,6 +136,7 @@ export const updateOrderPaymentStatus = async (req, res) => {
       return res.status(400).json({ message: 'Không thể thay đổi thanh toán của đơn hàng đã hủy.' });
     }
 
+    const prevPaymentStatus = order.paymentStatus;
     order.paymentStatus = paymentStatus;
 
     if (paymentStatus === 'paid' && order.orderStatus === 'pending') {
@@ -138,18 +145,26 @@ export const updateOrderPaymentStatus = async (req, res) => {
 
     const updatedOrder = await order.save();
 
-    const io = req.app.get('io');
-    if (io) io.emit('orderUpdated', updatedOrder);
+    if (prevPaymentStatus !== updatedOrder.paymentStatus && updatedOrder.orderStatus === 'completed') {
+      await syncUserLoyaltyStats(order.user);
+    }
 
-    res.json(updatedOrder);
+    const io = req.app.get('io');
+    emitOrderUpdated(io, updatedOrder);
+
+    return res.json(updatedOrder);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 };
 
 export const getAdminUsers = async (req, res) => {
   try {
-    const users = await User.find({ email: { $ne: 'thanhtinnguyen870@gmail.com' } })
+    const adminEmails = getAdminEmails();
+    const users = await User.find({
+      email: { $nin: adminEmails },
+      role: { $ne: 'admin' },
+    })
       .select('-password')
       .sort({ createdAt: -1 });
     res.json(users);
@@ -169,7 +184,7 @@ export const updateUserBlockStatus = async (req, res) => {
       return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
     }
 
-    if (user.email === 'thanhtinnguyen870@gmail.com') {
+    if (user.role === 'admin' || isAdminEmail(user.email)) {
       return res.status(400).json({ message: 'Không thể khóa tài khoản quản trị viên.' });
     }
 
@@ -208,7 +223,7 @@ export const updateUserInfo = async (req, res) => {
       return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
     }
 
-    if (user.email === 'thanhtinnguyen870@gmail.com') {
+    if (user.role === 'admin' || isAdminEmail(user.email)) {
       return res.status(400).json({ message: 'Không thể chỉnh sửa tài khoản quản trị viên.' });
     }
 
@@ -237,7 +252,7 @@ export const updateUserInfo = async (req, res) => {
 
 export const getAdminFoods = async (req, res) => {
   try {
-    const foods = await Food.find({}).populate('category', 'name slug').sort({ createdAt: -1 });
+    const foods = await Food.find({}).populate('category', 'name slug').sort({ createdAt: -1 }).lean();
     res.json(foods);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -246,7 +261,10 @@ export const getAdminFoods = async (req, res) => {
 
 export const getNotifications = async (req, res) => {
   try {
-    const notifications = await Notification.find({ type: 'REVIEW' }).populate('user', 'name').sort({ createdAt: -1 });
+    const notifications = await Notification.find({ type: 'REVIEW' })
+      .populate('user', 'name')
+      .sort({ createdAt: -1 })
+      .lean();
     res.json(notifications);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -261,7 +279,7 @@ export const markNotificationAsRead = async (req, res) => {
       const updatedNotification = await notification.save();
 
       const io = req.app.get('io');
-      if (io) io.emit('notificationRead', updatedNotification._id);
+      emitAdminNotification(io, 'notificationRead', updatedNotification._id);
 
       res.json(updatedNotification);
     } else {

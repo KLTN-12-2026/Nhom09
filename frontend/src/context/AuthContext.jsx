@@ -1,8 +1,7 @@
-import { createContext, useCallback, useContext, useState, useEffect, useRef } from 'react';
+import { useCallback, useState, useEffect, useRef } from 'react';
 import { toast } from 'react-toastify';
 import axiosClient from '../api/axiosClient';
-
-const AuthContext = createContext();
+import { AuthContext } from '../hooks/useAuth';
 
 const getStoredUser = () => {
   try {
@@ -28,6 +27,10 @@ export const AuthProvider = ({ children }) => {
   const updateUser = useCallback((userData) => {
     setUser((currentUser) => {
       if (!currentUser) return currentUser;
+      const hasChanges = Object.entries(userData).some(
+        ([key, val]) => currentUser[key] !== val,
+      );
+      if (!hasChanges) return currentUser;
       const updatedUser = { ...currentUser, ...userData };
       localStorage.setItem('userInfo', JSON.stringify(updatedUser));
       return updatedUser;
@@ -45,7 +48,7 @@ export const AuthProvider = ({ children }) => {
   const currentUserIdRef = useRef(user?._id ?? null);
   useEffect(() => {
     currentUserIdRef.current = user?._id ?? null;
-  }, [user?._id]);
+  }, [user?._id, updateUser]);
 
   useEffect(() => {
     const token = localStorage.getItem('token');
@@ -75,7 +78,7 @@ export const AuthProvider = ({ children }) => {
       }
     });
 
-  }, [user?._id]);
+  }, [user?._id, updateUser]);
 
   const login = useCallback(async (email, password) => {
     try {
@@ -147,6 +150,4 @@ export const AuthProvider = ({ children }) => {
     </AuthContext.Provider>
   );
 };
-
-export const useAuth = () => useContext(AuthContext);
 

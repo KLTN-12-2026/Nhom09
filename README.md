@@ -49,7 +49,7 @@ Các công nghệ chính trong hệ thống bao gồm:
   * Nhóm chọn **MongoDB** (NoSQL Document Store) thay vì MySQL. Lý do là vì thông tin món ăn và hồ sơ sức khỏe có cấu trúc động (mỗi món có thể có nhiều thẻ dinh dưỡng, người dùng có nhiều bệnh lý hoặc dị ứng khác nhau). MongoDB cho phép nhúng trực tiếp chi tiết đơn hàng (`OrderItem`) và bảng dinh dưỡng (`Nutrition`) vào trong cùng một document, giúp truy vấn nhanh hơn mà không phải JOIN nhiều bảng phức tạp.
   * Sử dụng thư viện **Mongoose** để tạo schema, quản lý kiểu dữ liệu và ràng buộc (validation) khi làm việc với MongoDB từ Node.js.
 * **Tích hợp Trí tuệ Nhân tạo (AI):**
-  * Nhóm tích hợp API của **Google Gemini** (`gemini-2.5-flash`) và **Groq Cloud** (`llama-3.3-70b-versatile`) để xây dựng chatbot tư vấn thực đơn khoa học theo thể trạng cá nhân.
+  * Nhóm tích hợp API của **Google Gemini** (`gemini-2.5-flash`) và **Groq Cloud** (`qwen/qwen3.8-27b`) để xây dựng chatbot tư vấn thực đơn khoa học theo thể trạng cá nhân.
 * **Giao tiếp Real-time:**
   * Sử dụng **Socket.io** để kết nối trực tiếp giữa client và server, hỗ trợ thông báo và cập nhật trạng thái đơn hàng ngay lập tức khi Admin duyệt đơn mà khách không cần load lại trang.
 
@@ -178,7 +178,7 @@ Sau khi chạy lệnh `npm run seed`, hệ thống đã sẵn sàng với các t
 
 | Vai trò | Email đăng nhập | Mật khẩu | Quyền hạn & Chức năng |
 | :--- | :--- | :---: | :--- |
-| **Quản trị viên (Admin)** | `thanhtinnguyen870@gmailcom` | `123456` | Truy cập toàn quyền vào trang Dashboard Quản trị, quản lý đơn hàng, thực đơn, khách hàng, doanh thu và nhật ký AI. |
+| **Quản trị viên (Admin)** | `thanhtinnguyen870@gmail.com` | `123456` | Truy cập toàn quyền vào trang Dashboard Quản trị, quản lý đơn hàng, thực đơn, khách hàng, doanh thu và nhật ký AI. |
 | **Khách hàng thân thiết** | `nhu@gmail.com` | `123456` | Tài khoản Hạng Vàng, đã có hồ sơ bệnh lý, đơn hàng mẫu, giỏ hàng và danh sách món yêu thích. |
 | **Khách hàng thường** | `user@foodcare.ai` | `123456` | Tài khoản mới, dùng để thử nghiệm luồng đặt hàng và cập nhật hồ sơ thể trạng BMI. |
 

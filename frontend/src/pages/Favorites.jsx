@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate } from 'react-router-dom';
 import { Heart, ShoppingCart, Trash2, UtensilsCrossed } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
-import { useFavorite } from '../context/FavoriteContext';
-import { useCart } from '../context/CartContext';
+import { useAuth } from '../hooks/useAuth';
+import { useFavorite } from '../hooks/useFavorite';
+import { useCart } from '../hooks/useCart';
 import axiosClient from '../api/axiosClient';
 
 const Favorites = () => {

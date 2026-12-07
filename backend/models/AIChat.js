@@ -27,6 +27,8 @@ const aiChatSchema = mongoose.Schema(
   }
 );
 
+aiChatSchema.index({ user: 1, createdAt: -1 });
+
 const AIChat = mongoose.model('AIChat', aiChatSchema);
 export default AIChat;
 

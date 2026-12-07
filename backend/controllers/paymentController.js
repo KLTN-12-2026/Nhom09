@@ -1,5 +1,19 @@
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import Order from '../models/Order.js';
+import { safeTimingEqualHex } from '../utils/securityHelpers.js';
+import { emitOrderUpdated } from '../utils/socketEmitter.js';
+
+const getClientIp = (req) => {
+  const forwarded = req.headers['x-forwarded-for'];
+  const rawIp = Array.isArray(forwarded)
+    ? forwarded[0]
+    : typeof forwarded === 'string'
+      ? forwarded.split(',')[0].trim()
+      : req.ip || req.socket?.remoteAddress || '127.0.0.1';
+
+  return String(rawIp).replace(/^::ffff:/, '') || '127.0.0.1';
+};
 
 const momoConfig = {
   partnerCode: process.env.MOMO_PARTNER_CODE,
@@ -31,7 +45,7 @@ const createMomoSignature = (payload) => {
 };
 
 const verifyMomoSignature = (payload) => {
-  if (!payload.signature) return false;
+  if (!payload.signature || !momoConfig.secretKey) return false;
 
   const rawSignature = [
     `accessKey=${momoConfig.accessKey}`,
@@ -54,7 +68,7 @@ const verifyMomoSignature = (payload) => {
     .update(rawSignature)
     .digest('hex');
 
-  return expectedSignature === payload.signature;
+  return safeTimingEqualHex(expectedSignature, payload.signature);
 };
 
 const ensureMomoConfig = () => {
@@ -150,7 +164,7 @@ export const handleMomoIpn = async (req, res) => {
     }
 
     const isValidSignature = verifyMomoSignature(req.body);
-    if (!isValidSignature) {
+    if (!isValidSignature || req.body.partnerCode !== momoConfig.partnerCode) {
       return res.status(400).json({ message: 'Invalid MoMo signature' });
     }
 
@@ -160,8 +174,11 @@ export const handleMomoIpn = async (req, res) => {
         const extraData = JSON.parse(Buffer.from(req.body.extraData, 'base64').toString('utf8'));
         appOrderId = extraData.orderId || appOrderId;
       } catch {
-
       }
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(appOrderId)) {
+      return res.status(404).json({ message: 'Order not found' });
     }
 
     const order = await Order.findById(appOrderId);
@@ -177,11 +194,11 @@ export const handleMomoIpn = async (req, res) => {
       return res.status(400).json({ message: 'MoMo payment amount does not match order total' });
     }
 
-    if (Number(req.body.resultCode) === 0) {
+    if (Number(req.body.resultCode) === 0 && order.paymentStatus !== 'paid') {
       const updatedOrder = await markOrderAsPaid(order);
 
       const io = req.app.get('io');
-      if (io) io.emit('orderUpdated', updatedOrder);
+      emitOrderUpdated(io, updatedOrder);
     }
 
     res.json({ message: 'MoMo IPN received' });
@@ -213,7 +230,7 @@ export const confirmMomoPaymentForDev = async (req, res) => {
 
     const updatedOrder = await markOrderAsPaid(order);
     const io = req.app.get('io');
-    if (io) io.emit('orderUpdated', updatedOrder);
+    emitOrderUpdated(io, updatedOrder);
 
     res.json(updatedOrder);
   } catch (error) {
@@ -293,7 +310,7 @@ export const createVnpayPayment = async (req, res) => {
       vnp_OrderType: 'other',
       vnp_Amount: String(amount),
       vnp_ReturnUrl: returnUrl,
-      vnp_IpAddr: '127.0.0.1',
+      vnp_IpAddr: getClientIp(req),
       vnp_CreateDate: createDate,
     };
 
@@ -324,13 +341,18 @@ export const createVnpayPayment = async (req, res) => {
 
 export const verifyVnpayPayment = async (req, res) => {
   try {
+    const tmnCode = (process.env.VNP_TMN_CODE || '').trim();
+    const secretKey = (process.env.VNP_HASH_SECRET || '').trim();
+    if (!secretKey) {
+      return res.status(500).json({ success: false, message: 'VNP_HASH_SECRET chưa được cấu hình trên máy chủ' });
+    }
+
     const vnpParams = { ...req.body };
     const secureHash = vnpParams.vnp_SecureHash;
 
     delete vnpParams.vnp_SecureHash;
     delete vnpParams.vnp_SecureHashType;
 
-    const secretKey = process.env.VNP_HASH_SECRET;
     const sortedParams = sortVnpayParams(vnpParams);
     const signData = Object.keys(sortedParams)
       .map((k) => `${k}=${sortedParams[k]}`)
@@ -339,10 +361,17 @@ export const verifyVnpayPayment = async (req, res) => {
     const hmac = crypto.createHmac('sha512', secretKey);
     const calculatedHash = hmac.update(Buffer.from(signData, 'utf-8')).digest('hex');
 
-    if (secureHash !== calculatedHash) {
+    if (!safeTimingEqualHex(calculatedHash, secureHash)) {
       return res.status(400).json({
         success: false,
         message: 'Chữ ký điện tử không hợp lệ (Sai checksum VNPay)',
+      });
+    }
+
+    if (tmnCode && vnpParams.vnp_TmnCode !== tmnCode) {
+      return res.status(400).json({
+        success: false,
+        message: 'Mã website thanh toán VNPay không khớp.',
       });
     }
 
@@ -350,17 +379,28 @@ export const verifyVnpayPayment = async (req, res) => {
     const orderId = txnRef.split('_')[0];
     const responseCode = vnpParams.vnp_ResponseCode;
 
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(404).json({ success: false, message: 'Không tìm thấy đơn hàng tương ứng' });
+    }
+
     const order = await Order.findById(orderId);
     if (!order) {
       return res.status(404).json({ success: false, message: 'Không tìm thấy đơn hàng tương ứng' });
     }
 
-    if (responseCode === '00') {
+    const expectedVnpAmount = Math.round(Number(order.totalAmount)) * 100;
+    if (Number(vnpParams.vnp_Amount) !== expectedVnpAmount) {
+      return res.status(400).json({
+        success: false,
+        message: 'Số tiền thanh toán VNPay không khớp với giá trị đơn hàng.',
+      });
+    }
 
+    if (responseCode === '00') {
       if (order.paymentStatus !== 'paid') {
         await markOrderAsPaid(order);
         const io = req.app.get('io');
-        if (io) io.emit('orderUpdated', order);
+        emitOrderUpdated(io, order);
       }
 
       return res.json({

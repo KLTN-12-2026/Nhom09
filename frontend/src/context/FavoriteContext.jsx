@@ -1,9 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'react-toastify';
 import axiosClient from '../api/axiosClient';
-import { useAuth } from './AuthContext';
-
-const FavoriteContext = createContext();
+import { useAuth } from '../hooks/useAuth';
+import { FavoriteContext } from '../hooks/useFavorite';
 
 export const FavoriteProvider = ({ children }) => {
   const { user } = useAuth();
@@ -93,6 +92,4 @@ export const FavoriteProvider = ({ children }) => {
     </FavoriteContext.Provider>
   );
 };
-
-export const useFavorite = () => useContext(FavoriteContext);
 
